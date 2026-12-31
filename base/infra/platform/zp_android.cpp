@@ -12,6 +12,7 @@
 #include <SDL3/SDL.h>
 
 #include <atomic>
+#include <cinttypes>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <string>
 #include <sys/file.h>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <sys/uio.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -140,6 +142,53 @@ void stack_signal(int, siginfo_t *, void *data) {
     errno = error;
 }
 
+/* ---- Crashes of the graphics driver ---- */
+
+const int kCrashSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+struct sigaction g_crash_before[sizeof(kCrashSignals) / sizeof(kCrashSignals[0])];
+std::once_flag g_crash_once;
+std::string g_crash_path;               /* the list of the programs that crashed, a line for each */
+std::vector<std::string> g_crash_known; /* its lines at the start */
+thread_local char g_crash_line[128];    /* of the program that this thread builds, or empty */
+
+/* Writes down what the thread was building, then leaves the crash to the handler from before. */
+void crash_signal(int number, siginfo_t *info, void *context) {
+    if (g_crash_line[0]) {
+        const int fd = open(g_crash_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            (void)!write(fd, g_crash_line, std::strlen(g_crash_line));
+            close(fd);
+        }
+        g_crash_line[0] = 0;
+    }
+    for (size_t i = 0; i < sizeof(kCrashSignals) / sizeof(kCrashSignals[0]); i++) {
+        if (kCrashSignals[i] != number)
+            continue;
+        const struct sigaction &before = g_crash_before[i];
+        sigaction(number, &before, nullptr);
+        if (before.sa_flags & SA_SIGINFO)
+            before.sa_sigaction(number, info, context);
+        else if (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN)
+            before.sa_handler(number);
+        /* Else the fault comes again, without a handler. */
+    }
+}
+
+void crash_start() {
+    g_crash_path = folder_of("ZOHAR_DATA_DIR") + "driver-crashes.txt";
+    if (FILE *file = std::fopen(g_crash_path.c_str(), "re")) {
+        char line[sizeof(g_crash_line)];
+        while (std::fgets(line, sizeof(line), file))
+            g_crash_known.push_back(line);
+        std::fclose(file);
+    }
+    struct sigaction action = {};
+    action.sa_sigaction = crash_signal;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    for (size_t i = 0; i < sizeof(kCrashSignals) / sizeof(kCrashSignals[0]); i++)
+        sigaction(kCrashSignals[i], &action, &g_crash_before[i]);
+}
+
 /* ---- Choosers ---- */
 
 struct Pick {
@@ -234,6 +283,30 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_projectzohar_android_ZoharActivity
         text += line;
     }
     return env->NewStringUTF(text.c_str());
+}
+
+bool zp_android_driver_begin(const char *name, const char *source) {
+    std::call_once(g_crash_once, crash_start);
+    /* Another text of the program or another version of the system, with its driver, is tried again. */
+    char system[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.build.fingerprint", system);
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (const char *text : {static_cast<const char *>(system), source})
+        for (; text && *text; text++)
+            hash = (hash ^ static_cast<unsigned char>(*text)) * 0x100000001b3ull;
+    std::snprintf(g_crash_line, sizeof(g_crash_line), "%016" PRIx64 " %.80s\n", hash, name);
+    for (const std::string &known : g_crash_known) {
+        if (known == g_crash_line) {
+            g_crash_line[0] = 0;
+            zlog_write(log_channel(), ZLOG_WARN, "%s is left out: the graphics driver crashed while it built it", name);
+            return false;
+        }
+    }
+    return true;
+}
+
+void zp_android_driver_end(void) {
+    g_crash_line[0] = 0;
 }
 
 void zp_android_process_begin(void) {

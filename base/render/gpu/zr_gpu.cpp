@@ -2152,6 +2152,24 @@ struct AndroidSurfaceLock {
 };
 #endif
 
+/* The building of an optional program (zp_android_driver_begin): not allowed where the driver crashed in it. */
+struct DriverTry {
+#ifdef __ANDROID__
+    const bool allowed;
+    DriverTry(const char *name, const char *source) : allowed(zp_android_driver_begin(name, source)) {}
+    ~DriverTry() {
+        if (allowed)
+            zp_android_driver_end();
+    }
+#else
+    const bool allowed = true;
+    DriverTry(const char *, const char *) {}
+    ~DriverTry() {}
+#endif
+    DriverTry(const DriverTry &) = delete;
+    DriverTry &operator=(const DriverTry &) = delete;
+};
+
 void configure_surface(ZrGpuDevice *d) {
     if (!d->surface || d->surface_width <= 0 || d->surface_height <= 0)
         return;
@@ -6360,6 +6378,9 @@ bool zr_gpu_outputs_supported(ZrGpuDevice *d, int outputs) {
         if (env[0] == '0')
             return false;
     }
+    const DriverTry attempt(("extra outputs " + std::to_string(outputs)).c_str(), draw_source(d).c_str());
+    if (!attempt.allowed)
+        return false;
     /* A texture of each format, and the pipelines that write the motion, that write zeros and
      * that write nothing to the outputs. */
     ZrGpuPipelineDesc descs[3] = {};
@@ -6409,6 +6430,17 @@ bool zr_gpu_lighting_supported(ZrGpuDevice *d) {
     if (d->lighting_support != 0)
         return d->lighting_support > 0;
     d->lighting_support = -1;
+#ifdef __ANDROID__
+    /* The compiler of Qualcomm's driver reads a null pointer in vkCreateGraphicsPipelines on the lit program (seen
+     * on the Adreno 840, driver 842.52). */
+    if (std::strstr(d->info.adapter, "Adreno")) {
+        zlog_write(log_channel(), ZLOG_WARN, "per-pixel lighting is left out: the graphics driver crashes on it");
+        return false;
+    }
+#endif
+    const DriverTry attempt("per-pixel lighting", lighting_source(d).c_str());
+    if (!attempt.allowed)
+        return false;
     ZrGpuPipelineDesc desc = {};
     desc.color_mask = ZR_COLOR_MASK_RGB | ZR_COLOR_MASK_ALPHA;
     desc.has_depth = 1;
@@ -7189,7 +7221,8 @@ ZrGpuImageProgram *image_program_make(ZrGpuDevice *d, const char *source, const 
     const bool parallel = d->image_parallel_compile.load(std::memory_order_acquire);
     if (!parallel)
         wgpuDevicePushErrorScope(d->device, WGPUErrorFilter_Validation);
-    WGPUShaderModule module = make_shader(d, source, entry);
+    const DriverTry attempt(entry, source);
+    WGPUShaderModule module = attempt.allowed ? make_shader(d, source, entry) : nullptr;
     WGPUBindGroupLayoutEntry entries[2 + ZR_GPU_IMAGE_INPUTS];
     for (WGPUBindGroupLayoutEntry &e : entries)
         e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
@@ -7511,7 +7544,8 @@ ZrGpuImageCompute *zr_gpu_image_compute_create(ZrGpuDevice *d, const char *sourc
     const bool parallel = d->image_parallel_compile.load(std::memory_order_acquire);
     if (!parallel)
         wgpuDevicePushErrorScope(d->device, WGPUErrorFilter_Validation);
-    WGPUShaderModule module = make_shader(d, source, entry);
+    const DriverTry attempt(entry, source);
+    WGPUShaderModule module = attempt.allowed ? make_shader(d, source, entry) : nullptr;
     WGPUBindGroupLayout layout = nullptr;
     WGPUPipelineLayout pipeline_layout = nullptr;
     WGPUComputePipeline pipeline = nullptr;
@@ -8295,7 +8329,8 @@ int zr_gpu_buffer_read(ZrGpuDevice *d, ZrGpuBuffer *b, uint64_t offset, uint64_t
 ZrGpuCompute *zr_gpu_compute_create(ZrGpuDevice *d, const char *source, const char *entry) {
     const uint64_t errors = d->errors.load();
     ZrGpuCompute *c = new ZrGpuCompute();
-    c->shader = make_shader(d, source, entry);
+    const DriverTry attempt(entry, source);
+    c->shader = attempt.allowed ? make_shader(d, source, entry) : nullptr;
     WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
     desc.label = sv(entry);
     desc.compute.module = c->shader;
@@ -8999,6 +9034,11 @@ bool zr_gpu_shadows_supported(ZrGpuDevice *d) {
         return d->shadow_support > 0;
     d->shadow_support = -1;
     if (!zr_gpu_lighting_supported(d))
+        return false;
+    const DriverTry attempt("shadows", (std::string(zr_gpu_shader_shadow) + zr_gpu_shader_shadow_receiver +
+                                        zr_gpu_shader_shadow_tiles)
+                                           .c_str());
+    if (!attempt.allowed)
         return false;
     wgpuDevicePushErrorScope(d->device, WGPUErrorFilter_Validation);
     bool made = make_shadow_pipelines(d);

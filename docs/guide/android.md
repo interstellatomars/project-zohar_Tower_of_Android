@@ -25,6 +25,7 @@ The converted data, the saves, the settings and the mods are in `Android/data/or
 - The launcher does not draw its pictures of the games, which needs a run of the game without a window.
 - RetroAchievements, the update check and the Flash player are not part of the package.
 - The window always fills the screen, whatever the window mode.
+- Per-pixel lighting, and the shadows and materials that need it, are not available on Adreno graphics (Qualcomm): the driver crashes on them. When the driver crashes on another effect, the program leaves that effect out from the next start on. Remove `driver-crashes.txt` in the folder above to try again.
 
 ## Building
 

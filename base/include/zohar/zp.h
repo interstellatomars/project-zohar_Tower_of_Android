@@ -304,6 +304,12 @@ void zp_android_frame_shown(void);
  * that the process runs, and at the end with what status it ended. Nothing in the launcher's own activity. */
 void zp_android_process_begin(void);
 void zp_android_process_end(int status);
+/* Around the building of an optional graphics program, whose text is source, on the calling thread. Drivers of
+ * tablets can crash in their compiler where others give an error, and a setting that needs the program would then
+ * end every later start. A crash between the two calls is written down, and _begin returns false from then on for
+ * the same program on the same system: the caller does without it. _end follows only a _begin that returned true. */
+bool zp_android_driver_begin(const char *name, const char *source);
+void zp_android_driver_end(void);
 #endif
 
 ZOHAR_EXTERN_C_END
