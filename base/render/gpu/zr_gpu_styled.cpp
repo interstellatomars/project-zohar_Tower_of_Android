@@ -12,6 +12,8 @@
  * at the top left like the graphics library's targets and textures, so nothing is flipped. */
 #include "zr_gpu_styled.h"
 
+#include "zohar/zlog.h"
+
 #include <webgpu/wgpu.h>
 
 #include <algorithm>
@@ -176,7 +178,7 @@ fn fs_gradient(in: VOut) -> @location(0) vec4f {
 enum class Prog : uint8_t { Color, Texture, Gradient, Blit, Filter, Mask, Blur, Shadow, StencilQuad };
 enum class Stencil : uint8_t { None, Always, Equal, ClipReplace, ClipIncrement };
 enum class Blend : uint8_t { Premultiplied, Replace, NoColor };
-enum class Kind : uint8_t { Layer, Postprocess, Target };
+enum class Kind : uint8_t { Layer, Postprocess, Target, Resolve };
 
 struct Rect {
     float x0, y0, x1, y1;
@@ -318,6 +320,8 @@ struct ZrGpuStyled {
     void end_pass();
     void layer_pass();
     void resolve_layer(int layer, Target &into);
+    void resolve(const Target &from, const Target &into, bool draw);
+    void probe();
     uint32_t push(const Uniforms &u);
     void scissor(IRect r);
     void draw_triangles(const ZrGpuStyledOp &op, const ZrGpuStyledList &list, Prog prog, WGPUBindGroup texture,
@@ -403,7 +407,7 @@ WGPURenderPipeline ZrGpuStyled::pipeline(Prog prog, Stencil stencil_mode, Blend 
     desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     desc.primitive.cullMode = WGPUCullMode_None;
     desc.depthStencil = kind == Kind::Layer ? &depth_stencil : nullptr;
-    desc.multisample.count = kind == Kind::Layer ? kLayerSamples : 1;
+    desc.multisample.count = kind == Kind::Layer || kind == Kind::Resolve ? kLayerSamples : 1;
     desc.fragment = &fragment;
     WGPURenderPipeline made = wgpuDeviceCreateRenderPipeline(device, &desc);
     pipelines[key] = made;
@@ -591,10 +595,22 @@ void ZrGpuStyled::layer_pass() {
     pass_layer = top;
 }
 
-/* A multisampled layer cannot be sampled: an empty pass resolves it into a plain texture. */
-void ZrGpuStyled::resolve_layer(int layer, Target &into) {
-    begin_pass(layers[static_cast<size_t>(layer)].view, Kind::Layer, false, 0, into.view);
+/* A multisampled layer cannot be sampled: a pass of its own resolves it into a plain texture. Adreno drivers
+ * do not resolve in a pass without draws, and the menus stay black. So the pass draws a clear quad, which
+ * changes nothing (as Dawn does, its toggle VulkanAddWorkToEmptyResolvePass). */
+void ZrGpuStyled::resolve(const Target &from, const Target &into, bool draw) {
+    begin_pass(from.view, Kind::Resolve, false, 0, into.view);
+    if (draw) {
+        Uniforms u = {};
+        draw_quad(Prog::StencilQuad, Blend::Premultiplied, Stencil::None, 0, nullptr, nullptr,
+                  Rect{0, 0, static_cast<float>(width), static_cast<float>(height)}, Rect{0, 0, 1, 1},
+                  IRect{0, 0, width, height}, u);
+    }
     end_pass();
+}
+
+void ZrGpuStyled::resolve_layer(int layer, Target &into) {
+    resolve(layers[static_cast<size_t>(layer)], into, true);
 }
 
 uint32_t ZrGpuStyled::push(const Uniforms &u) {
@@ -1025,8 +1041,84 @@ ZrGpuStyled *zr_gpu_styled_create(WGPUDevice device, WGPUQueue queue) {
     pixels.rowsPerImage = 1;
     WGPUExtent3D one = {1, 1, 1};
     wgpuQueueWriteTexture(queue, &destination, white, sizeof(white), &pixels, &one);
+#ifdef __ANDROID__
+    s->probe();
+#endif
     return s;
 }
+
+#ifdef __ANDROID__
+/* Says in the log whether the driver resolves a layer, with a draw in the pass and without one: a driver that does
+ * not leaves the menus black without an error. */
+void ZrGpuStyled::probe() {
+    constexpr int kSize = 64;
+    const int before_width = width, before_height = height;
+    width = height = kSize;
+    ensure_uniforms(1);
+    uniform_data.clear();
+    encoder = wgpuDeviceCreateCommandEncoder(device, nullptr);
+    Target layer, plain[2];
+    make_target(layer, kSize, kSize, kLayerSamples, false, kColorFormat);
+    WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    desc.size = 2 * 256 * kSize;
+    WGPUBuffer read = wgpuDeviceCreateBuffer(device, &desc);
+    begin_pass(layer.view, Kind::Resolve, true, 0);
+    Uniforms u = {};
+    draw_quad(Prog::Blit, Blend::Replace, Stencil::None, 0, white.group, nullptr, Rect{0, 0, kSize, kSize},
+              Rect{0, 0, 1, 1}, IRect{0, 0, kSize, kSize}, u);
+    end_pass();
+    for (int i = 0; i < 2; i++) {
+        make_target(plain[i], kSize, kSize, 1, true, kColorFormat);
+        resolve(layer, plain[i], i == 1);
+        WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        from.texture = plain[i].texture;
+        WGPUTexelCopyBufferInfo to = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        to.buffer = read;
+        to.layout.offset = static_cast<uint64_t>(i) * 256 * kSize;
+        to.layout.bytesPerRow = 256;
+        to.layout.rowsPerImage = kSize;
+        const WGPUExtent3D size = {kSize, kSize, 1};
+        wgpuCommandEncoderCopyTextureToBuffer(encoder, &from, &to, &size);
+    }
+    wgpuQueueWriteBuffer(queue, uniforms, 0, uniform_data.data(), uniform_data.size());
+    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
+    wgpuQueueSubmit(queue, 1, &commands);
+    wgpuCommandBufferRelease(commands);
+    wgpuCommandEncoderRelease(encoder);
+    encoder = nullptr;
+
+    int mapped = 0;
+    WGPUBufferMapCallbackInfo callback = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    callback.mode = WGPUCallbackMode_AllowSpontaneous;
+    callback.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *user, void *) {
+        *static_cast<int *>(user) = status == WGPUMapAsyncStatus_Success ? 1 : -1;
+    };
+    callback.userdata1 = &mapped;
+    wgpuBufferMapAsync(read, WGPUMapMode_Read, 0, desc.size, callback);
+    for (int tries = 0; mapped == 0 && tries < 100; tries++)
+        wgpuDevicePoll(device, true, nullptr);
+    int right[2] = {-1, -1};
+    const auto *data =
+        mapped == 1 ? static_cast<const uint8_t *>(wgpuBufferGetConstMappedRange(read, 0, desc.size)) : nullptr;
+    for (int i = 0; data && i < 2; i++) {
+        right[i] = 0;
+        for (int at = 0; at < kSize * kSize; at++)
+            right[i] += data[(i * kSize + at / kSize) * 256 + at % kSize * 4] == 255;
+    }
+    zlog_write(zlog_channel("gpu"), ZLOG_INFO, "layers resolved: %d of %d pixels without a draw, %d with one", right[0],
+               kSize * kSize, right[1]);
+    if (mapped == 1)
+        wgpuBufferUnmap(read);
+    wgpuBufferRelease(read);
+    free_target(layer);
+    for (Target &t : plain)
+        free_target(t);
+    uniform_data.clear();
+    width = before_width;
+    height = before_height;
+}
+#endif
 
 void zr_gpu_styled_destroy(ZrGpuStyled *s) {
     if (!s)
@@ -1109,10 +1201,13 @@ void zr_gpu_styled_forget_texture(ZrGpuStyled *s, WGPUTextureView view) {
 
 /* The list's triangles for the commands that follow. */
 static void begin_list(ZrGpuStyled *s, WGPUCommandEncoder encoder, const ZrGpuStyledList *list) {
-    uint32_t draws = 1 + list->filter_count * 20; /* the base layer, and more than the largest blur takes */
+    uint32_t draws = 2 + list->filter_count * 20; /* the base layer and its resolve, and more than the largest blur takes */
     for (uint32_t i = 0; i < list->op_count; i++) {
         const int kind = list->ops[i].kind;
-        draws += kind == ZR_STYLED_CLIP_SET || kind == ZR_STYLED_CLIP_SET_INVERSE ? 2 : 1;
+        /* A clip mask clears its area first, and a layer that is read is resolved first. */
+        const bool two = kind == ZR_STYLED_CLIP_SET || kind == ZR_STYLED_CLIP_SET_INVERSE ||
+                         kind == ZR_STYLED_COMPOSITE || kind == ZR_STYLED_SAVE_TEXTURE || kind == ZR_STYLED_SAVE_MASK;
+        draws += two ? 2 : 1;
     }
     s->ensure_uniforms(draws);
     s->uniform_data.clear();
