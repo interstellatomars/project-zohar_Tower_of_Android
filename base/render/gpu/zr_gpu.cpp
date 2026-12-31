@@ -1045,8 +1045,8 @@ uint64_t pipeline_key(const ZrGpuPipelineDesc &desc) {
     key = key * 3 + (!depth_only && desc.blend_enable ? desc.blend_d % 3 : 0);
     key = key * 5 + (has_depth ? desc.depth_test % 5 : 0);
     key = key * 2 + (has_depth && desc.depth_write ? 1 : 0);
-    key = key * 3 + (has_depth ? desc.mask_test % 3 : 0);
-    key = key * 3 + (has_depth ? desc.mask_write % 3 : 0);
+    key = key * 4 + (has_depth ? desc.mask_test % 4 : 0);
+    key = key * 4 + (has_depth ? desc.mask_write % 4 : 0);
     key = key * 4 + (depth_only ? 0 : (desc.color_mask & 3));
     key = key * 3 + desc.topology % 3;
     key = key * 2 + (has_depth ? 1 : 0);
@@ -1079,8 +1079,12 @@ uint64_t pipeline_key(const ZrGpuPipelineDesc &desc) {
  * reference value they also decide is set per draw. */
 uint64_t handle_key(const ZrGpuPipelineDesc &desc) {
     ZrGpuPipelineDesc shared = desc;
-    int test = desc.mask_test % 3, write = desc.mask_write % 3;
-    if (test != ZR_MASK_TEST_OFF) {
+    int test = desc.mask_test % 4, write = desc.mask_write % 4;
+    if (test == ZR_MASK_TEST_ONCE) {
+        shared.mask_write = ZR_MASK_WRITE_CLEAR;
+    } else if (test == ZR_MASK_TEST_OFF && write == ZR_MASK_WRITE_SET_NEW) {
+        /* writes both bits: a pipeline of its own */
+    } else if (test != ZR_MASK_TEST_OFF) {
         bool writes_opposite = (test == ZR_MASK_TEST_SET && write == ZR_MASK_WRITE_CLEAR) ||
                                (test == ZR_MASK_TEST_CLEAR && write == ZR_MASK_WRITE_SET);
         shared.mask_test = ZR_MASK_TEST_SET;
@@ -1668,8 +1672,8 @@ static ZrGpuPipelineDesc zero_clamp_desc(const ZrGpuPipelineDesc &base) {
     if (desc.depth_write && desc.depth_test == ZR_DEPTH_GREATER)
         desc.depth_test = ZR_DEPTH_EQUAL;
     desc.depth_write = 0;
-    const int mask_test = desc.mask_test % 3;
-    const int mask_write = desc.mask_write % 3;
+    const int mask_test = desc.mask_test % 4;
+    const int mask_write = desc.mask_write % 4;
     if (mask_test == ZR_MASK_TEST_SET && mask_write == ZR_MASK_WRITE_CLEAR)
         desc.mask_test = ZR_MASK_TEST_CLEAR;
     else if (mask_test == ZR_MASK_TEST_CLEAR && mask_write == ZR_MASK_WRITE_SET)
@@ -1940,16 +1944,22 @@ static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc,
         prep.depth.format = kDepthFormat;
         prep.depth.depthCompare = kCompare[desc.depth_test % 5];
         prep.depth.depthWriteEnabled = desc.depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
-        /* The mask bit is bit 0 of the stencil buffer. A test fixes the reference, so a
-         * write of the opposite value flips the bit instead of replacing it. */
+        /* The mask bit is bit 0 of the stencil buffer, the mark of ZR_MASK_TEST_ONCE bit 1. A test
+         * fixes the reference, so a write of the opposite value flips the bit instead of replacing
+         * it; the once test passes on 01 and flips both bits to 10. */
         WGPUStencilFaceState face = {};
         face.compare = WGPUCompareFunction_Always;
         face.failOp = WGPUStencilOperation_Keep;
         face.depthFailOp = WGPUStencilOperation_Keep;
         face.passOp = WGPUStencilOperation_Keep;
-        int test = desc.mask_test % 3, write = desc.mask_write % 3;
-        uint32_t stencil_ref = 0;
-        if (test != ZR_MASK_TEST_OFF) {
+        int test = desc.mask_test % 4, write = desc.mask_write % 4;
+        uint32_t stencil_ref = 0, stencil_bits = 1;
+        if (test == ZR_MASK_TEST_ONCE) {
+            face.compare = WGPUCompareFunction_Equal;
+            face.passOp = WGPUStencilOperation_Invert;
+            stencil_ref = 1;
+            stencil_bits = 3;
+        } else if (test != ZR_MASK_TEST_OFF) {
             face.compare = WGPUCompareFunction_Equal;
             stencil_ref = test == ZR_MASK_TEST_SET ? 1 : 0;
             bool writes_opposite = (test == ZR_MASK_TEST_SET && write == ZR_MASK_WRITE_CLEAR) ||
@@ -1958,7 +1968,8 @@ static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc,
                 face.passOp = WGPUStencilOperation_Invert;
         } else if (write != ZR_MASK_WRITE_KEEP) {
             face.passOp = WGPUStencilOperation_Replace;
-            stencil_ref = write == ZR_MASK_WRITE_SET ? 1 : 0;
+            stencil_ref = write == ZR_MASK_WRITE_CLEAR ? 0 : 1;
+            stencil_bits = write == ZR_MASK_WRITE_SET_NEW ? 3 : 1;
         }
         if (p_out) {
             p_out->stencil_reference = stencil_ref;
@@ -1967,8 +1978,8 @@ static void prepare_draw_pipeline(ZrGpuDevice *d, const ZrGpuPipelineDesc &desc,
         }
         prep.depth.stencilFront = face;
         prep.depth.stencilBack = face;
-        prep.depth.stencilReadMask = 1;
-        prep.depth.stencilWriteMask = face.passOp != WGPUStencilOperation_Keep ? 1 : 0;
+        prep.depth.stencilReadMask = stencil_bits;
+        prep.depth.stencilWriteMask = face.passOp != WGPUStencilOperation_Keep ? stencil_bits : 0;
     }
 
     if (p_out) {

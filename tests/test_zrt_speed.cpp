@@ -190,6 +190,38 @@ int main() {
         zrt_clock_set_speed(ZRT_SPEED_NORMAL);
     }
 
+    /* Catching up: frames that are late at the normal speed keep their place, so that the game does
+     * not fall behind the sound; a long delay is dropped, and without the switch every one is. */
+    {
+        zrt_clock_set_mode(ZRT_CLOCK_TIMER);
+        double ms[2] = {};
+        for (int on = 0; on < 2; on++) {
+            zrt_clock_set_catch_up(on != 0);
+            zrt_clock_restart();
+            zrt_clock_wait_frame(2, &late);
+            const uint64_t start = zp_time_ns();
+            for (int cycle = 0; cycle < 5; cycle++) {
+                zp_sleep_until_ns(zp_time_ns() + 13000000ull); /* 13 ms of work in a frame of 8 ms */
+                zrt_clock_wait_frame(2, &late);
+                if (on) {
+                    ZTEST_CHECK_EQ(late, 0);
+                    ZTEST_CHECK(zrt_clock_behind_ns() >= 4000000u && zrt_clock_behind_ns() < 9000000u);
+                }
+                zrt_clock_wait_frame(2, &late);
+                ZTEST_CHECK_EQ(zrt_clock_behind_ns(), 0u);
+            }
+            ms[on] = static_cast<double>(zp_time_ns() - start) / 1e6;
+        }
+        std::printf("late frames: 10 frames in %.1f ms, %.1f ms with catching up (80 on time)\n", ms[0], ms[1]);
+        ZTEST_CHECK(ms[0] > 110.0);
+        ZTEST_CHECK(std::fabs(ms[1] - 80.0) < 6.0);
+        zp_sleep_until_ns(zp_time_ns() + 300000000ull);
+        zrt_clock_wait_frame(2, &late);
+        ZTEST_CHECK(late > 0);
+        ZTEST_CHECK_EQ(zrt_clock_behind_ns(), 0u);
+        zrt_clock_set_catch_up(false);
+    }
+
     /* Toggling speed in ZRT_CLOCK_AUDIO mode keeps frame_start intact (no skipped FMV frame). */
     {
         uint64_t fake_audio_ns = 0;

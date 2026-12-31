@@ -54,6 +54,7 @@ struct PerfStats {
     /* A short line in the log every ten seconds without --stats-every: on Android, where the
      * player's report is the only way to see how a device keeps up. */
     bool stats_brief = false;
+    uint64_t stats_breaks[ZR_PASS_BREAKS] = {}; /* zr_context_pass_breaks at the last line */
     ZrGpuStats hint_timing = {}; /* the device's times when the system last heard of them */
     int64_t hint_gpu_ns = 0;
     uint64_t stats_phase_start[ZR_GPU_PHASES] = {};
@@ -592,12 +593,22 @@ void stats_turn(PerfStats *s) {
             s->stats_phase_start[i] = phase[i];
         }
         const double seconds = static_cast<double>(now - s->stats_start_ns) / 1e9;
+        uint64_t breaks[ZR_PASS_BREAKS];
+        double br[ZR_PASS_BREAKS];
+        zr_context_pass_breaks(s->render, breaks);
+        for (int i = 0; i < ZR_PASS_BREAKS; i++) {
+            br[i] = static_cast<double>(breaks[i] - s->stats_breaks[i]) / logic_frames;
+            s->stats_breaks[i] = breaks[i];
+        }
         zlog_write(s->log, ZLOG_INFO,
-                   "speed: %.1f frames/s, %.1f pictures/s, work %.1f ms (slowest %.0f), models %.1f, cpu %.1f (%.0f%%), "
+                   "speed: %.1f frames/s, %.1f pictures/s (%.1f left out), passes ended by captures %.1f targets %.1f effects %.1f, "
+                   "work %.1f ms (slowest %.0f), models %.1f, cpu %.1f (%.0f%%), "
                    "gpu %.1f (depth %.1f flat %.1f views %.1f shadow %.1f present %.1f aa %.1f other %.1f, longest %.1f, %.0f "
                    "passes), encode %.1f acquire %.1f submit %.1f present %.1f wait %.1f, "
                    "%.0f draws %.0f vertices",
-                   logic_frames / seconds, static_cast<double>(pictures) / seconds, work_avg, work_max,
+                   logic_frames / seconds, static_cast<double>(pictures) / seconds,
+                   br[ZR_PASS_BREAK_SKIPPED] * logic_frames / seconds, br[ZR_PASS_BREAK_CAPTURE],
+                   br[ZR_PASS_BREAK_TARGET], br[ZR_PASS_BREAK_SOFT], work_avg, work_max,
                    static_cast<double>(s->stats_scene_us) / turns / 1000.0,
                    static_cast<double>(cpu - s->stats_cpu_start_ns) / logic_frames / 1e6, cpu_share * 100.0,
                    timed_all_ms, timed_ms[ZR_GPU_TIMED_DEPTH], timed_ms[ZR_GPU_TIMED_FLAT], timed_ms[ZR_GPU_TIMED_VIEWS],

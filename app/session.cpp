@@ -1825,6 +1825,11 @@ int app_run_session(const AppArgs &args) {
         zp_wall_clock_fix(&date);
         zlog_write(s.log, ZLOG_INFO, "deterministic run: the frame clock steps");
     } else {
+#ifdef __ANDROID__
+        /* A tablet can be too slow for a scene: pictures are left out rather than time, since the
+         * sound does not wait. */
+        zrt_clock_set_catch_up(true);
+#endif
         if (!args.audio_out.empty())
             zlog_write(s.log, ZLOG_WARN, "--audio-out needs --step, no sound file is written");
         /* A hidden run is automated: its sound is mixed at the real rate and played nowhere. */

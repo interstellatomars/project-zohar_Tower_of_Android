@@ -55,6 +55,8 @@ The clock keeps frames on a grid of field boundaries rather than measuring each 
 
 When the work was late, the clock does not try to catch up by shortening the next frame. It stores in `*late` the number of extra fields that went by (at most 1000), and the frame ends at the next field boundary after the present time. That is how a late frame behaved on the console: it missed its field and waited for the next one. After more than 30 extra fields, which only a long load or a stall produces, the clock starts over from the present time instead of keeping the old grid. `zrt_clock_restart` forgets the previous frame's start on purpose, after a pause or a long load, so that the frame after it is not counted as late.
 
+A console game that ran late fell behind its own sound, and so does this clock's. `zrt_clock_set_catch_up(true)` keeps the two together on a device that is too slow for some scenes: a frame of `zrt_clock_wait_frame` that ends up to a quarter of a second late keeps its place on the grid, `*late` stays 0, and the next frames end as soon as their work does until the delay is made up. `zrt_clock_behind_ns` tells how much is left, and while that is a frame or more the render thread leaves pictures out, at most three in a row. A longer delay, such as a load, is dropped as described above. The Android build switches this on; elsewhere it is off.
+
 `zrt_clock_wait_field(&late)` lengthens the frame that the last wait ended by one more field, the same way, without counting a new logic frame. It serves games whose frames must end on a field of a given parity. Episode I is an example: its frames start on an even field, so a frame that ends on an odd field after a late frame waits one more.
 
 ### Modes

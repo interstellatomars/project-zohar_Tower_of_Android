@@ -314,6 +314,9 @@ struct Clock {
     uint64_t logic_frac_total_ns = 0;
     uint64_t logic_frac_added_ns = 0;
     std::atomic<int> frame_fields{0};
+    /* zrt_clock_set_catch_up, and what the frames have yet to make up. */
+    std::atomic<bool> catch_up{false};
+    std::atomic<uint64_t> behind_ns{0};
     /* Game speed: the percent of the normal pace, the pause, and the logic frame up to which a
      * paused game may still run. */
     std::atomic<int> speed{ZRT_SPEED_NORMAL};
@@ -390,7 +393,18 @@ void zrt_clock_set_audio_source(uint64_t (*played_ns)(void *user), void *user) {
     }
 }
 
+void zrt_clock_set_catch_up(bool on) {
+    g_clock.catch_up.store(on);
+    if (!on)
+        g_clock.behind_ns.store(0);
+}
+
+uint64_t zrt_clock_behind_ns(void) {
+    return g_clock.behind_ns.load(std::memory_order_relaxed);
+}
+
 void zrt_clock_restart(void) {
+    g_clock.behind_ns.store(0);
     {
         std::lock_guard<std::mutex> lock(g_clock.mutex);
         g_clock.started = false;
@@ -640,6 +654,7 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
 
     uint64_t now = now_in_base();
     uint64_t next_start;
+    uint64_t behind = 0;
     if (!started) {
         next_start = now;
     } else {
@@ -678,8 +693,14 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
              * single-frame draw rate. Leave *late = 0 and *actual_millionths at planned so
              * callers neither pad an extra interlaced field nor double-count catch-up. */
             const bool ff_catchup = !audio && speed > ZRT_SPEED_NORMAL && over <= 150000000ull;
+            const bool catch_up = g_clock.catch_up.load() && mode == ZRT_CLOCK_TIMER && count && whole &&
+                                  !actual_millionths && speed == ZRT_SPEED_NORMAL && over <= 250000000ull;
             if (ff_catchup) {
                 next_start = deadline;
+            } else if (catch_up) {
+                next_start = deadline;
+                behind = over;
+                g_counters.late_frames.fetch_add(1, std::memory_order_relaxed);
             } else {
                 uint64_t extra = (over + field_ns - 1) / field_ns;
                 if (late)
@@ -719,6 +740,7 @@ void clock_wait_fields(int fields_per_frame, int *late, bool count, uint32_t num
             }
         }
     }
+    g_clock.behind_ns.store(behind, std::memory_order_relaxed);
     uint64_t logic_step_ns = planned_span_ns;
     if (!whole && actual_millionths) {
         const uint32_t planned_m = static_cast<uint32_t>(1000000ull * num / den);

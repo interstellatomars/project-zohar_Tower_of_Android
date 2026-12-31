@@ -81,6 +81,14 @@ uint32_t zrt_clock_mark_span(int fields_per_frame, bool tick);
 /* Lengthens the frame that the last wait ended by one field, the same way, without counting a
  * logic frame: for a frame that must end on a field of a given parity. */
 void zrt_clock_wait_field(int *late);
+/* Catching up, off by default: the whole frames that zrt_clock_wait_frame waits for in the timer
+ * mode, at normal speed, keep their place on the time line when the work was late. Up to a quarter
+ * of a second is made up by the frames that follow, which end as soon as their work does, and *late
+ * stays 0. The game then keeps pace with the sound on a device that is too slow for some scenes; the
+ * renderer leaves out pictures meanwhile (ZrContext::execute). A longer delay, a load, is dropped as without catching up. */
+void zrt_clock_set_catch_up(bool on);
+/* How far the last frame ended behind its place, for the frames that catch up; 0 otherwise. */
+uint64_t zrt_clock_behind_ns(void);
 /* Forgets the previous frame's start, after a pause or a long load. */
 void zrt_clock_restart(void);
 /* Logic frames counted since the start. */

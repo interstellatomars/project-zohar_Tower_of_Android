@@ -426,6 +426,8 @@ struct ZrContext {
     std::atomic<bool> hold{false};
     std::atomic<uint64_t> present_min_interval{0};       /* zr_context_set_present_min_interval */
     uint64_t ff_last_draw_ns = 0;                        /* render side: last drawn frame time during FFW */
+    int late_skipped = 0;                                /* render side: pictures left out in a row to catch up */
+    std::atomic<uint64_t> pass_breaks[ZR_PASS_BREAKS] = {}; /* zr_context_pass_breaks */
     bool ff_skipped_drawn = false;                       /* render side: a drawn frame was skipped since last draw */
     std::atomic<bool> window_shown{true};                /* zr_context_set_window_shown */
     std::atomic<bool> window_focused{true};              /* zr_context_set_window_focused */
@@ -654,10 +656,12 @@ void expand_state(const ZrState &s, int topology, std::vector<Variant> &out) {
     base.desc.depth_write = s.depth_write;
     base.desc.mask_test = s.mask_test == ZR_MASKTEST_WHERE_SET     ? ZR_MASK_TEST_SET
                           : s.mask_test == ZR_MASKTEST_WHERE_CLEAR ? ZR_MASK_TEST_CLEAR
+                          : s.mask_test == ZR_MASKTEST_ONCE        ? ZR_MASK_TEST_ONCE
                                                                    : ZR_MASK_TEST_OFF;
-    base.desc.mask_write = s.mask_write == ZR_MASK_SET     ? ZR_MASK_WRITE_SET
-                           : s.mask_write == ZR_MASK_CLEAR ? ZR_MASK_WRITE_CLEAR
-                                                           : ZR_MASK_WRITE_KEEP;
+    base.desc.mask_write = s.mask_write == ZR_MASK_SET       ? ZR_MASK_WRITE_SET
+                           : s.mask_write == ZR_MASK_CLEAR   ? ZR_MASK_WRITE_CLEAR
+                           : s.mask_write == ZR_MASK_SET_NEW ? ZR_MASK_WRITE_SET_NEW
+                                                             : ZR_MASK_WRITE_KEEP;
     base.desc.color_mask = static_cast<uint8_t>(((s.color_mask & ZR_WRITE_RGB) ? ZR_COLOR_MASK_RGB : 0) |
                                                 ((s.color_mask & ZR_WRITE_A) ? ZR_COLOR_MASK_ALPHA : 0));
     base.desc.topology = static_cast<uint8_t>(topology);
@@ -2162,6 +2166,14 @@ void ZrContext::finish_frame(ZrFrame *frame, std::vector<ZrImage *> &to_destroy)
 void ZrContext::execute(ZrFrame *frame) {
     const bool empty_repeat =
         frame->commands.empty() && !frame->scene && !frame->vstage && !frame->shadow && !frame->hold;
+    /* A frame that fills a capture slot for the first time is drawn: later frames read the slot. */
+    auto makes_capture = [&]() {
+        for (const Cmd &c : frame->commands)
+            if (c.type == CmdType::Capture && c.slot >= 0 && c.slot < ZR_CAPTURE_SLOTS && !captures[c.slot] &&
+                deferred_capture_slot != c.slot)
+                return true;
+        return false;
+    };
     bool skip_draw = frames.load(std::memory_order_relaxed) < skip_draw_until.load(std::memory_order_relaxed);
     if (!skip_draw && has_window && shown_once && window_shown.load(std::memory_order_relaxed) && !frame->hold &&
         frame->external_outputs == 0 && zr_views::level(views) == zr_views::kNone &&
@@ -2185,21 +2197,25 @@ void ZrContext::execute(ZrFrame *frame) {
             const uint64_t now = zp_time_ns();
             if (empty_repeat && (ff_skipped_drawn || (last != 0 && now >= last && now - last < 50000000ull))) {
                 skip_draw = true;
-            } else if (last != 0 && now >= last && now - last < effective_interval) {
-                bool uninitialized_capture = false;
-                for (const Cmd &c : frame->commands) {
-                    if (c.type == CmdType::Capture && c.slot >= 0 && c.slot < ZR_CAPTURE_SLOTS &&
-                        !captures[c.slot] && deferred_capture_slot != c.slot) {
-                        uninitialized_capture = true;
-                        break;
-                    }
-                }
-                if (!uninitialized_capture)
-                    skip_draw = true;
+            } else if (last != 0 && now >= last && now - last < effective_interval && !makes_capture()) {
+                skip_draw = true;
             }
         } else {
             ff_last_draw_ns = 0;
             ff_skipped_drawn = false;
+            /* The game is behind its clock (zrt_clock_set_catch_up) by a frame or more: this picture
+             * is left out, which gives the graphics card the time to catch up. At most three in a
+             * row, each for one more frame of delay, so that the picture never stands still. */
+            const uint64_t behind = zrt_clock_behind_ns();
+            if (behind != 0 && !empty_repeat && late_skipped < 3) {
+                const uint64_t frame_ns = static_cast<uint64_t>(std::max(zrt_clock_frame_fields(), 1)) *
+                                          zrt_clock_field_period_ns();
+                if (behind >= frame_ns * static_cast<uint64_t>(1 + late_skipped) && !makes_capture()) {
+                    skip_draw = true;
+                    pass_breaks[ZR_PASS_BREAK_SKIPPED].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            late_skipped = skip_draw ? late_skipped + 1 : 0;
         }
     }
     if (skip_draw) {
@@ -2786,6 +2802,7 @@ void ZrContext::execute(ZrFrame *frame) {
     if (output_set > 0)
         plan_output_passes(frame->commands, dead_captures, output_passes, scene_point, post_before);
     auto reopen_pass = [&](bool depth_ro) {
+        pass_breaks[ZR_PASS_BREAK_SOFT].fetch_add(1, std::memory_order_relaxed);
         zr_gpu_pass_end(gpu);
         if (pass_outputs != 0) {
             ZrGpuTexture *pass_outs[ZR_GPU_OUTPUT_KINDS] = {};
@@ -3481,6 +3498,7 @@ void ZrContext::execute(ZrFrame *frame) {
                     deferred_capture_target = target;
                     break;
                 }
+                pass_breaks[ZR_PASS_BREAK_CAPTURE].fetch_add(1, std::memory_order_relaxed);
                 if (ZrGpuTexture *slot = capture(cmd.slot, page_color != nullptr && page_is_native))
                     if (slot != page_color) {
                         ZrGpuTexture *from = page_color ? page_color : target;
@@ -3512,6 +3530,7 @@ void ZrContext::execute(ZrFrame *frame) {
             }
             break;
         case CmdType::AuxBegin: {
+            pass_breaks[ZR_PASS_BREAK_TARGET].fetch_add(1, std::memory_order_relaxed);
             int index = aux_get(cmd.aux_target_width, cmd.aux_target_height, cmd.aux_width, cmd.aux_height);
             aux_failed = index < 0;
             if (aux_failed)
@@ -4805,6 +4824,11 @@ void zr_context_set_window_shown(ZrContext *c, bool shown) {
 
 void zr_context_set_window_focused(ZrContext *c, bool focused) {
     c->window_focused.store(focused);
+}
+
+void zr_context_pass_breaks(const ZrContext *c, uint64_t out[ZR_PASS_BREAKS]) {
+    for (int k = 0; k < ZR_PASS_BREAKS; k++)
+        out[k] = c->pass_breaks[k].load(std::memory_order_relaxed);
 }
 
 void zr_context_set_skip_draw_until(ZrContext *c, uint64_t frame) {

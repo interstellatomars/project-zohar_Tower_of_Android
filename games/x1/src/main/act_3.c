@@ -63,8 +63,10 @@
  * the 0x80 the begin wrote. A darkened pixel holds A, or A + 0x80 once a later segment's
  * back quads set the top bit again, and both fail the test of any later segment whose
  * strength times A is 128 or more: within one shadow pass a pixel is darkened once. The
- * port tests the top bit with the mask and the rest with the picture's alpha, which a
- * capture taken where the original flushed the texture gives to the front quads.
+ * port keeps that rule with the mask and a mark beside it (ZR_MASKTEST_ONCE), without reading
+ * the picture. For a strength of 128 or more it tests the top bit with the mask and the rest
+ * with the picture's alpha, which a capture taken where the original flushed the texture gives
+ * to the front quads.
  * Differences: a byte above 128 does not fit the picture's alpha, so after a darkening
  * of strength above 128 the port can darken the pixel again where the original could not,
  * and the original darkens a pixel again when both strengths multiply to less than 128
@@ -298,7 +300,7 @@ static void shadow_begin_draw(void *user) {
     state.depth_test = ZR_DEPTH_GREATER;
     state.depth_write = 0;
     state.color_mask = ZR_WRITE_A;
-    state.mask_write = ZR_MASK_SET;
+    state.mask_write = ZR_MASK_SET_NEW;
     memset(corners, 0, sizeof(corners));
     /* The whole picture, which may be wider than the original's and has it in its middle. */
     corners[0].x = -(x1_frame_picture_extend() * 16);
@@ -408,27 +410,37 @@ static void shadow_volume_draw(void *user) {
     zr_2d_set_state(frame, &state);
     shadow_volume_side(frame, draw, 1, 0);
 
-    /* The texture flush: the front quads read the picture as it is now. The original's
-     * alpha test sees the whole byte. Here the mask test takes its top bit and the alpha
-     * test the rest, which the capture holds: 128 where nothing darkened the pixel. */
-    shadow_volume_capture(frame, draw, 2);
     zr_state_default(&state);
     state.blend = ZR_BLEND_FIXED;
     state.fixed_alpha = (u8)draw->alpha;
     state.depth_test = ZR_DEPTH_GREATER;
     state.depth_write = 0;
-    state.alpha_test = ZR_ATEST_EQUAL;
-    state.alpha_ref = (u8)draw->alpha;
-    state.alpha_fail = ZR_AFAIL_KEEP;
     state.color_mask = ZR_WRITE_ALL;
-    state.mask_test = ZR_MASKTEST_WHERE_SET;
-    state.mask_write = draw->alpha >= 128 ? ZR_MASK_SET : ZR_MASK_CLEAR;
-    state.texture.kind = ZR_TEXTURE_CAPTURE;
-    state.texture.slot = SHADOW_CAPTURE_SLOT;
-    state.texture_function = ZR_TFX_MODULATE;
-    state.texture_alpha = 1;
-    state.clamp_u = 1;
-    state.clamp_v = 1;
+    if (draw->alpha < 128) {
+        /* The original's test comes to this: the top bit is set, and no segment darkened the
+         * pixel since the begin. The texel's color does not count, since the vertex color is
+         * black. The renderer keeps both facts itself, so the picture is not copied: a copy per
+         * segment ends the render pass each time, dozens of times a frame with a few actors,
+         * which a tile-based graphics chip pays for with a load and a store of the whole picture. */
+        state.mask_test = ZR_MASKTEST_ONCE;
+        state.mask_write = ZR_MASK_CLEAR;
+    } else {
+        /* The texture flush: the front quads read the picture as it is now. The original's
+         * alpha test sees the whole byte. Here the mask test takes its top bit and the alpha
+         * test the rest, which the capture holds: 128 where nothing darkened the pixel. */
+        shadow_volume_capture(frame, draw, 2);
+        state.alpha_test = ZR_ATEST_EQUAL;
+        state.alpha_ref = (u8)draw->alpha;
+        state.alpha_fail = ZR_AFAIL_KEEP;
+        state.mask_test = ZR_MASKTEST_WHERE_SET;
+        state.mask_write = ZR_MASK_SET;
+        state.texture.kind = ZR_TEXTURE_CAPTURE;
+        state.texture.slot = SHADOW_CAPTURE_SLOT;
+        state.texture_function = ZR_TFX_MODULATE;
+        state.texture_alpha = 1;
+        state.clamp_u = 1;
+        state.clamp_v = 1;
+    }
     zr_2d_set_state(frame, &state);
     shadow_volume_side(frame, draw, 2, (u32)draw->alpha << 24);
 

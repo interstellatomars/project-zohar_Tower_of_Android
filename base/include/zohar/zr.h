@@ -67,9 +67,13 @@ enum {
     ZR_MASK_KEEP = 0,      /* leave the mask as it is */
     ZR_MASK_SET = 1,       /* set it on drawn pixels */
     ZR_MASK_CLEAR = 2,     /* clear it on drawn pixels */
-    ZR_MASK_FROM_ALPHA = 3 /* set where source alpha is 128 or more, clear elsewhere (two draws) */
+    ZR_MASK_FROM_ALPHA = 3, /* set where source alpha is 128 or more, clear elsewhere (two draws) */
+    ZR_MASK_SET_NEW = 4     /* set it on drawn pixels, which ZR_MASKTEST_ONCE may draw again */
 };
-enum { ZR_MASKTEST_NONE = 0, ZR_MASKTEST_WHERE_SET = 1, ZR_MASKTEST_WHERE_CLEAR = 2 };
+/* ZR_MASKTEST_ONCE draws where the mask is set, but each pixel only once until ZR_MASK_SET_NEW is
+ * drawn there, whatever sets the mask again meanwhile. It clears the mask where it draws: its state
+ * has the mask write ZR_MASK_CLEAR. */
+enum { ZR_MASKTEST_NONE = 0, ZR_MASKTEST_WHERE_SET = 1, ZR_MASKTEST_WHERE_CLEAR = 2, ZR_MASKTEST_ONCE = 3 };
 enum { ZR_WRITE_R = 1, ZR_WRITE_G = 2, ZR_WRITE_B = 4, ZR_WRITE_A = 8, ZR_WRITE_RGB = 7, ZR_WRITE_ALL = 15 };
 /* ZR_TEXTURE_AUX is the auxiliary target of the last zr_target_aux_begin before the draw. */
 enum { ZR_TEXTURE_NONE = 0, ZR_TEXTURE_IMAGE = 1, ZR_TEXTURE_CAPTURE = 2, ZR_TEXTURE_AUX = 3 };
@@ -354,6 +358,17 @@ void zr_context_set_window_focused(ZrContext *c, bool focused);
 /* Skips GPU drawing and presenting for frames before the given frame count while still applying
  * texture uploads and releases, so hidden capture runs can reach a later frame quickly. Any thread. */
 void zr_context_set_skip_draw_until(ZrContext *c, uint64_t frame);
+/* Running totals of what ended the passes on the game target early (captures, auxiliary targets,
+ * changes to and from effects that read the depth), and of the pictures left out to catch up with
+ * the clock (zrt_clock_set_catch_up). Any thread. */
+enum {
+    ZR_PASS_BREAK_CAPTURE,
+    ZR_PASS_BREAK_TARGET,
+    ZR_PASS_BREAK_SOFT,
+    ZR_PASS_BREAK_SKIPPED,
+    ZR_PASS_BREAKS
+};
+void zr_context_pass_breaks(const ZrContext *c, uint64_t out[ZR_PASS_BREAKS]);
 /* Reads what the window shows (the picture and the overlay set last) as RGBA bytes, row by row
  * from the top, without presenting. width and height get the window's size. rgba_out may be
  * null to ask only for the size, else it holds width * height * 4 bytes. Waits for submitted

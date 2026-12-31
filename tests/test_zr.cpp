@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -266,6 +267,100 @@ int main(int argc, char **argv) {
         ZTEST_CHECK(near(160, 16, 255, 0, 0));
         ZTEST_CHECK(near(160, 48, 50, 50, 50));
         ZTEST_CHECK(near(224, 16, 255, 0, 0)); /* untouched column keeps the clear's mask */
+    }
+
+    /* ---- The mask's mark: the once test against a capture before each piece ----
+     * Episode I's shadow volumes: per piece, back quads clear the mask, front quads darken where it
+     * is set and nothing darkened before, and the back quads set the mask again. The console read
+     * "before" from the picture's alpha. Overlapping pieces of random places and strengths must
+     * give the same picture both ways. */
+    {
+        struct Piece {
+            int back[4], front[4], alpha;
+        };
+        std::vector<Piece> pieces;
+        uint32_t seed = 12345;
+        auto random = [&seed](int below) {
+            seed = seed * 1103515245u + 12345u;
+            return static_cast<int>((seed >> 16) % static_cast<uint32_t>(below));
+        };
+        for (int i = 0; i < 48; i++) {
+            Piece p = {};
+            for (int *q : {p.back, p.front}) {
+                q[0] = random(400);
+                q[1] = random(340);
+                q[2] = q[0] + 20 + random(90);
+                q[3] = q[1] + 20 + random(90);
+            }
+            p.alpha = 12 + random(116);
+            pieces.push_back(p);
+        }
+        auto draw = [&](bool once) {
+            ZrFrame *f = zr_frame_begin(ctx);
+            zr_clear(f, 1, 1, rgba(200, 150, 100, 0));
+            /* The first frame leaves marks and alphas behind; the begin of the second shadow pass
+             * must do away with them. */
+            for (int pass = 0; pass < 2; pass++) {
+                zr_state_default(&state);
+                state.color_mask = ZR_WRITE_A;
+                state.mask_write = once ? ZR_MASK_SET_NEW : ZR_MASK_SET;
+                zr_2d_set_state(f, &state);
+                sprite(f, 0, 0, ZR_GAME_WIDTH, ZR_GAME_HEIGHT, 0, rgba(0, 0, 0, 128));
+                for (const Piece &p : pieces) {
+                    zr_state_default(&state);
+                    state.color_mask = 0;
+                    state.mask_write = ZR_MASK_CLEAR;
+                    zr_2d_set_state(f, &state);
+                    sprite(f, p.back[0], p.back[1], p.back[2], p.back[3], 0, 0);
+                    if (!once)
+                        zr_target_capture(f, 3);
+                    zr_state_default(&state);
+                    state.blend = ZR_BLEND_FIXED;
+                    state.fixed_alpha = static_cast<uint8_t>(p.alpha);
+                    state.mask_write = ZR_MASK_CLEAR;
+                    if (once) {
+                        state.mask_test = ZR_MASKTEST_ONCE;
+                    } else {
+                        state.mask_test = ZR_MASKTEST_WHERE_SET;
+                        state.alpha_test = ZR_ATEST_EQUAL;
+                        state.alpha_ref = static_cast<uint8_t>(p.alpha);
+                        state.alpha_fail = ZR_AFAIL_KEEP;
+                        state.texture.kind = ZR_TEXTURE_CAPTURE;
+                        state.texture.slot = 3;
+                        state.texture_function = ZR_TFX_MODULATE;
+                        state.texture_alpha = 1;
+                    }
+                    zr_2d_set_state(f, &state);
+                    sprite(f, p.front[0], p.front[1], p.front[2], p.front[3], 0,
+                           rgba(0, 0, 0, static_cast<uint8_t>(p.alpha)), static_cast<float>(p.front[0]) / ZR_GAME_WIDTH,
+                           static_cast<float>(p.front[1]) / ZR_GAME_HEIGHT,
+                           static_cast<float>(p.front[2]) / ZR_GAME_WIDTH,
+                           static_cast<float>(p.front[3]) / ZR_GAME_HEIGHT);
+                    zr_state_default(&state);
+                    state.color_mask = 0;
+                    state.mask_write = ZR_MASK_SET;
+                    zr_2d_set_state(f, &state);
+                    sprite(f, p.back[0], p.back[1], p.back[2], p.back[3], 0, rgba(0, 0, 0, 128));
+                }
+            }
+            zr_frame_submit(f);
+            read();
+            return pixels;
+        };
+        const std::vector<uint8_t> captured = draw(false);
+        uint64_t before[ZR_PASS_BREAKS], after[ZR_PASS_BREAKS];
+        zr_context_pass_breaks(ctx, before);
+        const std::vector<uint8_t> once = draw(true);
+        zr_context_pass_breaks(ctx, after);
+        ZTEST_CHECK_EQ(after[ZR_PASS_BREAK_CAPTURE], before[ZR_PASS_BREAK_CAPTURE]);
+        int differ = 0, darkened = 0;
+        for (size_t i = 0; i < once.size(); i += 4) {
+            differ += std::memcmp(&once[i], &captured[i], 3) != 0;
+            darkened += once[i] != 200;
+        }
+        std::printf("mark: %d pixels darkened, %d differ from the captures\n", darkened, differ);
+        ZTEST_CHECK(darkened > 20000);
+        ZTEST_CHECK_EQ(differ, 0);
     }
 
     /* ---- Runtime images, a capture and its redraw, strips, fans and lines ---- */
