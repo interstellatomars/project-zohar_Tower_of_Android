@@ -7685,17 +7685,44 @@ bool card_self_test(ZrContext *c, zr_vstage::Context *vc) {
     std::vector<uint32_t> vertices, flags, indices, counts;
     bool ok = run_now(vc, &frame, kInteger, vertices, flags, indices, counts);
     uint32_t differ = 0;
+    /* For the log: how often each word of a vertex and the clip flag differ, and in which runs. */
+    uint32_t words_differ[9] = {}, strip_words_differ[9] = {}, first_got = 0, first_expected = 0, first_word = 9;
+    uint64_t runs_differ = 0;
     std::vector<uint32_t> kept;
     if (ok) {
+        static_assert(sizeof(ZrGpuVertex) == 32);
+        const auto note = [&](uint32_t v, const ZrGpuVertex &want, uint32_t at, uint32_t *counts_of) {
+            uint32_t w[8];
+            std::memcpy(w, &want, sizeof(w));
+            for (uint32_t k = 0; k < 8; k++) {
+                const uint32_t got = vertices[at * 8ull + k];
+                if (got == w[k])
+                    continue;
+                counts_of[k]++;
+                if (first_word == 9) {
+                    first_word = k;
+                    first_got = got;
+                    first_expected = w[k];
+                }
+            }
+            for (uint32_t r = 0; r < kRuns; r++)
+                if (v >= run_start[r] && v < run_start[r] + run_count[r])
+                    runs_differ |= 1ull << r;
+        };
         for (uint32_t v = 0; v < frame.vertices; v++) {
-            if (std::memcmp(&vertices[v * 8ull], &expected[v], sizeof(ZrGpuVertex)) != 0 ||
-                (flags[v] & 1) != expected_clip[v])
+            const bool clip_differs = (flags[v] & 1) != expected_clip[v];
+            if (std::memcmp(&vertices[v * 8ull], &expected[v], sizeof(ZrGpuVertex)) != 0 || clip_differs) {
                 differ++;
+                note(v, expected[v], v, words_differ);
+                words_differ[8] += clip_differs;
+            }
         }
         for (uint32_t v = 0; v < frame.seconds && v < second_written.size(); v++)
             if (second_written[v] &&
-                std::memcmp(&vertices[(frame.vertices + v) * 8ull], &expected_second[v], sizeof(ZrGpuVertex)) != 0)
+                std::memcmp(&vertices[(frame.vertices + v) * 8ull], &expected_second[v], sizeof(ZrGpuVertex)) != 0) {
                 differ++;
+                note(v, expected_second[v], frame.vertices + v, strip_words_differ);
+            }
         for (uint32_t t = 0; t < frame.triangles; t++) {
             const uint32_t *tri = &indices[t * 3ull];
             if (tri[0] == tri[2] && tri[1] == tri[2])
@@ -7712,6 +7739,14 @@ bool card_self_test(ZrContext *c, zr_vstage::Context *vc) {
                !ok ? "the passes did not run" : passed ? "passed" : "FAILED", frame.vertices, frame.seconds, differ,
                kept.size() / 3, frame.triangles, expected_triangles.size() / 3, kRuns,
                counts == expected_counts ? "equal" : "differ");
+    if (ok && differ) {
+        const uint32_t *w = words_differ, *t = strip_words_differ;
+        zlog_write(log_channel(), ZLOG_WARN,
+                   "the card's vertex stage test: differ by word %u %u %u %u %u %u %u %u clip %u, second strips %u %u %u "
+                   "%u %u %u %u %u, runs %011llx, first: word %u is %08x, not %08x",
+                   w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
+                   static_cast<unsigned long long>(runs_differ), first_word, first_got, first_expected);
+    }
     return passed;
 }
 

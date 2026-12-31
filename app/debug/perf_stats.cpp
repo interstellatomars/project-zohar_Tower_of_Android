@@ -51,6 +51,10 @@ struct PerfStats {
      * the sums of the current period. */
     uint64_t stats_period_ns = 0;
     bool stats_log = false; /* --stats-every was given: the line goes to the log */
+    /* A short line in the log every ten seconds without --stats-every: on Android, where the
+     * player's report is the only way to see how a device keeps up. */
+    bool stats_brief = false;
+    uint64_t stats_phase_start[ZR_GPU_PHASES] = {};
     /* The rows of the Performance panel: the last period's figures, a name and a value each. */
     std::vector<PerfRow> perf_rows;
     /* The last frames' work time and the last times between two pictures, in milliseconds, for
@@ -228,7 +232,7 @@ void stats_turn(PerfStats *s) {
     /* The figures are gathered for the log line (--stats-every) and for the Performance panel
      * while the debug panels are shown, which takes a period of one second without the line. */
     const bool panel = s->overlay && zdbg_overlay_visible(s->overlay);
-    if (!s->stats_log && !panel && !s->bench) {
+    if (!s->stats_log && !s->stats_brief && !panel && !s->bench) {
         zr_gpu_set_pass_timing(0);
         zpk_set_timing_enabled(false);
         zr_scene_set_debug_stats(zreport_running() ? 1 : 0);
@@ -250,7 +254,7 @@ void stats_turn(PerfStats *s) {
         }();
         zr_gpu_set_pass_timing(sample_every);
     }
-    const uint64_t period_ns = s->stats_log ? s->stats_period_ns : 1000000000ull;
+    const uint64_t period_ns = s->stats_log ? s->stats_period_ns : s->stats_brief && !panel ? 10000000000ull : 1000000000ull;
     uint64_t now = zp_time_ns();
     if (s->stats_log && !s->first_picture_logged && zr_context_frames(s->render) > 0) {
         s->first_picture_logged = true;
@@ -277,6 +281,7 @@ void stats_turn(PerfStats *s) {
         s->stats_frames_start = zr_context_frames(s->render);
         s->stats_cpu_start_ns = process_cpu_ns();
         s->stats_logic_start = zrt_clock_frame_count();
+        zr_gpu_phase_ns(s->stats_phase_start);
         zpk_counters(&s->stats_reads_start);
         uint32_t discard[64];
         while (zrt_clock_take_work_us(discard, 64) == 64) {
@@ -559,6 +564,28 @@ void stats_turn(PerfStats *s) {
                 row("perf.row.game", state_text, "perf.tip.game", ZDBG_STATE_PLAIN);
         }
     }
+    if (s->stats_brief && !s->stats_log && !panel) {
+        /* Under 300 characters, which is what a report keeps of a line. */
+        uint64_t phase[ZR_GPU_PHASES];
+        double ph[ZR_GPU_PHASES];
+        zr_gpu_phase_ns(phase);
+        for (int i = 0; i < ZR_GPU_PHASES; i++) {
+            ph[i] = static_cast<double>(phase[i] - s->stats_phase_start[i]) / logic_frames / 1e6;
+            s->stats_phase_start[i] = phase[i];
+        }
+        const double seconds = static_cast<double>(now - s->stats_start_ns) / 1e9;
+        zlog_write(s->log, ZLOG_INFO,
+                   "speed: %.1f frames/s, %.1f pictures/s, work %.1f ms (slowest %.0f), models %.1f, cpu %.1f (%.0f%%), "
+                   "gpu %.1f (scene %.1f longest %.1f), encode %.1f acquire %.1f submit %.1f present %.1f wait %.1f, "
+                   "%.0f draws %.0f vertices",
+                   logic_frames / seconds, static_cast<double>(pictures) / seconds, work_avg, work_max,
+                   static_cast<double>(s->stats_scene_us) / turns / 1000.0,
+                   static_cast<double>(cpu - s->stats_cpu_start_ns) / logic_frames / 1e6, cpu_share * 100.0,
+                   timed_all_ms, timed_ms[ZR_GPU_TIMED_DEPTH] + timed_ms[ZR_GPU_TIMED_FLAT], timed_longest_ms,
+                   ph[ZR_GPU_PHASE_ENCODE], ph[ZR_GPU_PHASE_ACQUIRE], ph[ZR_GPU_PHASE_SUBMIT],
+                   ph[ZR_GPU_PHASE_PRESENT], ph[ZR_GPU_PHASE_WAIT], static_cast<double>(s->stats_draws) / turns,
+                   static_cast<double>(s->stats_scene_vertices) / turns);
+    }
     if (s->stats_log)
         zlog_write(
             s->log, ZLOG_INFO,
@@ -701,6 +728,10 @@ void perf_stats_set_overlay(PerfStats *s, ZdbgOverlay *overlay) {
 void perf_stats_set_period(PerfStats *s, int seconds) {
     s->stats_period_ns = static_cast<uint64_t>(seconds) * 1000000000ull;
     s->stats_log = seconds > 0;
+#ifdef __ANDROID__
+    s->stats_brief = true;
+    zr_gpu_set_phase_timing(1);
+#endif
 }
 
 void perf_stats_turn(PerfStats *s) {
