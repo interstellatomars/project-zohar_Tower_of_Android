@@ -258,7 +258,12 @@ const char kHelp[] = "Usage: zohar [options]\n"
 
 } // namespace
 
+#ifdef __ANDROID__
+/* SDL's activity calls SDL_main, below. */
+static int program_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
     zp_attach_console();
     zlog_add_console_sink();
     AppArgs args;
@@ -396,3 +401,12 @@ int main(int argc, char **argv) {
         return app_run_flash_session(args);
     return args.game.empty() ? app_run_launcher(args) : app_run_session(args);
 }
+
+#ifdef __ANDROID__
+extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char **argv) {
+    zp_android_process_begin();
+    const int status = program_main(argc, argv);
+    zp_android_process_end(status);
+    return status;
+}
+#endif

@@ -18,6 +18,9 @@
 #
 # Needs: git, a C compiler, make, nasm, meson, ninja, pkg-config (and on Windows diffutils).
 # Usage: tools/build/build_ffmpeg.sh [jobs]
+# ANDROID_NDK_HOME with ZOHAR_ANDROID_ABI (arm64-v8a or x86_64) in the environment builds for Android
+# (tools/build/build_android.sh sets them).
+# ZOHAR_DAV1D_URL names another repository to fetch the same pinned commit of dav1d from.
 # ZOHAR_DEP_CACHE in the environment names another download cache than third_party/_cache.
 set -eu
 
@@ -52,6 +55,19 @@ MINGW*|MSYS*|CLANG*|UCRT*)
     WINDOWS=0
     ;;
 esac
+ANDROID=0
+if [ -n "${ZOHAR_ANDROID_ABI:-}" ]; then
+    # CMake names the processor after the ABI's compiler triple.
+    case "$ZOHAR_ANDROID_ABI" in
+    arm64-v8a) ANDROID_CPU=aarch64 ;;
+    x86_64) ANDROID_CPU=x86_64 ;;
+    *) echo "error: no Android build for the ABI $ZOHAR_ANDROID_ABI" >&2; exit 1 ;;
+    esac
+    ANDROID=1
+    PLATFORM="android-$ANDROID_CPU"
+    NDK_BIN=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
+    ANDROID_CC="$NDK_BIN/$ANDROID_CPU-linux-android${ZOHAR_ANDROID_API:-30}-clang"
+fi
 CACHE="${ZOHAR_DEP_CACHE:-$ROOT/third_party/_cache}"
 PREFIX="$CACHE/ffmpeg-$FFMPEG_TAG-$FFMPEG_COMPONENTS-$PLATFORM"
 WORK="$CACHE/ffmpeg-build-$PLATFORM"
@@ -72,9 +88,29 @@ fetch() { # url tag commit directory
     fi
 }
 
+MESON_CROSS=""
+if [ "$ANDROID" = 1 ]; then
+    cat >"$WORK/android.ini" <<END
+[binaries]
+c = '$ANDROID_CC'
+cpp = '$ANDROID_CC++'
+ar = '$NDK_BIN/llvm-ar'
+strip = '$NDK_BIN/llvm-strip'
+nasm = 'nasm'
+pkg-config = 'pkg-config'
+[host_machine]
+system = 'android'
+cpu_family = '$ANDROID_CPU'
+cpu = '$ANDROID_CPU'
+endian = 'little'
+END
+    MESON_CROSS="--cross-file $WORK/android.ini"
+fi
+
 echo "== dav1d $DAV1D_TAG"
-fetch https://code.videolan.org/videolan/dav1d.git "$DAV1D_TAG" "$DAV1D_COMMIT" "$WORK/dav1d"
-meson setup "$WORK/dav1d/build" "$WORK/dav1d" --buildtype release --default-library static \
+fetch "${ZOHAR_DAV1D_URL:-https://code.videolan.org/videolan/dav1d.git}" "$DAV1D_TAG" "$DAV1D_COMMIT" "$WORK/dav1d"
+# shellcheck disable=SC2086 # the cross file is two words
+meson setup $MESON_CROSS "$WORK/dav1d/build" "$WORK/dav1d" --buildtype release --default-library static \
     --prefix "$WORK/deps" --libdir lib -Denable_tools=false -Denable_tests=false -Db_staticpic=true >/dev/null
 ninja -C "$WORK/dav1d/build" -j "$JOBS" install >/dev/null
 
@@ -90,6 +126,11 @@ if [ "$WINDOWS" = 1 ]; then
     # toolchain's POSIX threads stay off, so that its threading library never has to travel
     # beside the libraries: the configuration is otherwise the one of the other systems.
     EXTRA="--target-os=mingw32 --cc=$CC --disable-pthreads"
+fi
+if [ "$ANDROID" = 1 ]; then
+    EXTRA="--target-os=android --enable-cross-compile --arch=$ANDROID_CPU --cc=$ANDROID_CC --cxx=$ANDROID_CC++"
+    EXTRA="$EXTRA --ar=$NDK_BIN/llvm-ar --nm=$NDK_BIN/llvm-nm --ranlib=$NDK_BIN/llvm-ranlib"
+    EXTRA="$EXTRA --strip=$NDK_BIN/llvm-strip --pkg-config=pkg-config --extra-ldflags=-Wl,-z,max-page-size=16384"
 fi
 # The configure line. Components: the readers and decoders of the games' own
 # movies, royalty-free modern ones for replacement movies and their sound, and

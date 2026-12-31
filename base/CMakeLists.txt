@@ -20,6 +20,7 @@ add_library(zohar_base STATIC
     infra/cfg/zsettings_page.cpp
     infra/str/zstr.cpp
     infra/platform/zp.cpp
+    $<$<PLATFORM_ID:Android>:infra/platform/zp_android.cpp>
     infra/platform/zp_pace.cpp
     services/disc/zd.cpp
     services/disc/zd_compressed.cpp

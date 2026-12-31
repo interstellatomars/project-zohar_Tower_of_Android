@@ -1,0 +1,52 @@
+// Packs what tools/build/build_android.sh has built: the native libraries (src/main/jniLibs) and the files
+// beside the program (src/main/assets/program.zip). The script passes the version and SDL's source folder.
+plugins {
+    id "com.android.application"
+}
+
+def sdlSource = project.findProperty("zoharSdl") ?: "${rootDir}/../third_party/_cache/SDL"
+
+android {
+    namespace "org.projectzohar.android"
+    compileSdk 35
+    defaultConfig {
+        applicationId "org.projectzohar.android"
+        minSdk 30
+        targetSdk 35
+        versionCode((project.findProperty("zoharVersionCode") ?: "1") as int)
+        versionName((project.findProperty("zoharVersion") ?: "0") as String)
+    }
+    // SDL's activity comes from the same source as the library: the two refuse each other otherwise.
+    sourceSets.main.java.srcDirs += ["${sdlSource}/android-project/app/src/main/java"]
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+    signingConfigs {
+        // A key of your own (ZOHAR_KEYSTORE and its password) lets every later build update the installed one.
+        if (System.getenv("ZOHAR_KEYSTORE")) {
+            own {
+                storeFile file(System.getenv("ZOHAR_KEYSTORE"))
+                storePassword System.getenv("ZOHAR_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ZOHAR_KEY_ALIAS") ?: "zohar"
+                keyPassword System.getenv("ZOHAR_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig System.getenv("ZOHAR_KEYSTORE") ? signingConfigs.own : signingConfigs.debug
+        }
+    }
+    packagingOptions {
+        jniLibs {
+            // SDL opens the program's library by its path in the installed package's folder.
+            useLegacyPackaging true
+        }
+    }
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}

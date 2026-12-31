@@ -14,7 +14,7 @@
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_loadso.h>
 #endif
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
 #include <dirent.h>
 #include <unistd.h>
 #endif
@@ -367,6 +367,9 @@ struct ZrGpuPipeline {
 struct ZrGpuDevice {
     WGPUInstance instance = nullptr;
     WGPUSurface surface = nullptr;
+#ifdef __ANDROID__
+    void *android_window = nullptr; /* the ANativeWindow the surface was made for */
+#endif
     WGPUAdapter adapter = nullptr;
     WGPUDevice device = nullptr;
     WGPUQueue queue = nullptr;
@@ -2138,9 +2141,27 @@ WGPUPresentMode library_present_mode(int mode) {
     }
 }
 
+#ifdef __ANDROID__
+/* Keeps the window's surface from being taken away (zp_android_surface_lock). */
+struct AndroidSurfaceLock {
+    void *const native = zp_android_surface_lock();
+    AndroidSurfaceLock() = default;
+    AndroidSurfaceLock(const AndroidSurfaceLock &) = delete;
+    AndroidSurfaceLock &operator=(const AndroidSurfaceLock &) = delete;
+    ~AndroidSurfaceLock() { zp_android_surface_unlock(); }
+};
+#endif
+
 void configure_surface(ZrGpuDevice *d) {
     if (!d->surface || d->surface_width <= 0 || d->surface_height <= 0)
         return;
+#ifdef __ANDROID__
+    /* Without the window that the surface was made for nothing can be set up: zr_gpu_present makes the
+     * surface again when the system has given another window. */
+    const AndroidSurfaceLock window;
+    if (!window.native || window.native != d->android_window)
+        return;
+#endif
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     wgpuSurfaceGetCapabilities(d->surface, d->adapter, &caps);
     /* The game target holds display-ready values, so a format without a transfer curve is wanted.
@@ -3785,7 +3806,7 @@ const char *missing_required_feature(const WGPULimits &l) {
     return nullptr;
 }
 
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
 /* The Vulkan loader opens every driver it finds, to ask each one for its adapters, and a driver it
  * closes again can leave its libraries in memory (Mesa's drivers of other cards and its software
  * driver bring a compiler library of about 24 MiB). The first attempt lets the loader open only the
@@ -3880,6 +3901,7 @@ int open_adapter(ZrGpuDevice *d, const ZpNativeHandle *native_window, WGPUInstan
         WGPUSurfaceSourceXlibWindow xlib = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
         WGPUSurfaceSourceWindowsHWND win32 = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
         WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
+        WGPUSurfaceSourceAndroidNativeWindow android = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
         switch (native_window->kind) {
         case ZP_NATIVE_WAYLAND:
             wayland.display = native_window->a;
@@ -3896,13 +3918,24 @@ int open_adapter(ZrGpuDevice *d, const ZpNativeHandle *native_window, WGPUInstan
             win32.hinstance = reinterpret_cast<void *>(native_window->b);
             surface_desc.nextInChain = &win32.chain;
             break;
+        case ZP_NATIVE_ANDROID:
+            android.window = native_window->a;
+            surface_desc.nextInChain = &android.chain;
+            break;
         case ZP_NATIVE_METAL:
             metal.layer = native_window->a;
             surface_desc.nextInChain = &metal.chain;
             break;
         default: break;
         }
+#ifdef __ANDROID__
+        const AndroidSurfaceLock window;
+        android.window = window.native ? window.native : native_window->a;
+#endif
         d->surface = wgpuInstanceCreateSurface(d->instance, &surface_desc);
+#ifdef __ANDROID__
+        d->android_window = android.window;
+#endif
         if (!d->surface)
             reason = ZR_GPU_FAIL_SURFACE;
     }
@@ -4055,12 +4088,12 @@ static ZrGpuDevice *create_device(const ZpNativeHandle *native_window, int width
     }
 #endif
     bool limited = false;
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
     if (extras.backends & WGPUInstanceBackend_Vulkan)
         limited = limit_vulkan_drivers();
 #endif
     int reason = open_adapter(d, native_window, extras, limited);
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
     /* No adapter among the limited drivers: every driver, the software ones too. */
     if (limited) {
         unsetenv("VK_LOADER_DRIVERS_SELECT");
@@ -7939,8 +7972,47 @@ void record_present(ZrGpuDevice *d, WGPUCommandEncoder encoder, WGPUTextureView 
 
 } // namespace
 
+#ifdef __ANDROID__
+/* Makes the surface again for the window that the system gave after the program was in the background.
+ * Returns whether there is a surface to present to. The caller holds the surface lock. */
+static bool android_follow_window(ZrGpuDevice *d, void *native) {
+    if (!native)
+        return false;
+    if (native == d->android_window && d->surface)
+        return true;
+    wgpuDevicePoll(d->device, true, nullptr);
+    d->frames_in_flight.clear();
+    if (d->surface) {
+        if (d->surface_configured)
+            wgpuSurfaceUnconfigure(d->surface);
+        wgpuSurfaceRelease(d->surface);
+    }
+    d->surface_configured = false;
+    WGPUSurfaceDescriptor surface_desc = WGPU_SURFACE_DESCRIPTOR_INIT;
+    WGPUSurfaceSourceAndroidNativeWindow android = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
+    android.window = native;
+    surface_desc.nextInChain = &android.chain;
+    d->surface = wgpuInstanceCreateSurface(d->instance, &surface_desc);
+    d->android_window = d->surface ? native : nullptr;
+    if (!d->surface) {
+        zlog_write(log_channel(), ZLOG_ERROR, "the window surface could not be made again");
+        return false;
+    }
+    zlog_write(log_channel(), ZLOG_INFO, "the window surface was made again");
+    configure_surface(d);
+    return d->surface_configured;
+}
+#endif
+
 int zr_gpu_present(ZrGpuDevice *d, ZrGpuTexture *game_target, const ZrGpuPresentDesc *desc) {
     end_open_pass(d);
+#ifdef __ANDROID__
+    const AndroidSurfaceLock window;
+    if (d->android_window && !android_follow_window(d, window.native)) {
+        zr_gpu_flush(d);
+        return Z_ERROR_BUSY;
+    }
+#endif
     if (!d->surface || !d->surface_configured) {
         zr_gpu_flush(d);
         return Z_ERROR_UNSUPPORTED;

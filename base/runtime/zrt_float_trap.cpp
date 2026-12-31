@@ -10,7 +10,7 @@
 
 #include <atomic>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__)
 #define ZRT_FLOAT_TRAP 1
 #include <csignal>
 #include <cstring>

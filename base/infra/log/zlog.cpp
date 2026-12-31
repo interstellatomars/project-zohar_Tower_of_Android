@@ -2,6 +2,9 @@
 
 #include "zohar/zdbg_problems.h"
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -59,6 +62,13 @@ const char *level_name(int level) {
 }
 
 void console_sink(void *, int channel, int level, const char *text) {
+#ifdef __ANDROID__
+    /* No terminal: the system's log (adb logcat -s zohar). */
+    __android_log_print(level >= ZLOG_ERROR  ? ANDROID_LOG_ERROR
+                        : level >= ZLOG_WARN ? ANDROID_LOG_WARN
+                                             : ANDROID_LOG_INFO,
+                        "zohar", "%s: %s", zlog_channel_name(channel), text);
+#endif
     std::fprintf(level >= ZLOG_WARN ? stderr : stdout, "[%s] %s: %s\n", level_name(level), zlog_channel_name(channel),
                  text);
 }

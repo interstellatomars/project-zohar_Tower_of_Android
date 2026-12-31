@@ -66,6 +66,7 @@ See [docs/guide/building.md](docs/guide/building.md) for other presets (`debug`,
 - [From a disc to a running game](docs/guide/getting-started.md): setup, supported discs, controls, and saves
 - [Running the program](docs/guide/running.md): settings, display and graphics options, input profiles, and CLI options
 - [Modding guide](docs/modding/README.md): installing mods and creating your own
+- [Android](docs/guide/android.md): the port for Android tablets
 - [Building](docs/guide/building.md): build requirements, presets, platform notes, and packaging
 - [Full documentation index](docs/README.md): architecture, base layer, Episode I, II, and III technical docs, and tools
 - [CONTRIBUTING.md](CONTRIBUTING.md): contribution guidelines and legal rules

@@ -11,6 +11,8 @@
 !/.clang-format
 !/.github/
 !/.github/**
+!/android/
+!/android/**
 !/app/
 !/app/**
 !/base/
@@ -46,3 +48,11 @@ third_party/_cache/
 # Never tracked, wherever they sit.
 __pycache__/
 *.pyc
+
+# The Android build's staged files and output.
+/android/.gradle/
+/android/build/
+/android/local.properties
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/app/src/main/assets/

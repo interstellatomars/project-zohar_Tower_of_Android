@@ -57,6 +57,16 @@ zohar_add_windows_resources(zmod
 add_executable(zpack zpack/main.cpp)
 target_link_libraries(zpack PRIVATE zohar_base zohar_warnings)
 
+# A cross build cannot run the zpack it builds: a zpack of the build machine writes the packs.
+set(_zpack zpack)
+if(CMAKE_CROSSCOMPILING)
+    set(ZOHAR_HOST_ZPACK "" CACHE FILEPATH "zpack built for the machine that builds (cross builds only)")
+    if(NOT ZOHAR_HOST_ZPACK)
+        message(FATAL_ERROR "zohar: a cross build needs ZOHAR_HOST_ZPACK, a zpack built for this machine")
+    endif()
+    set(_zpack "${ZOHAR_HOST_ZPACK}")
+endif()
+
 # The project data pack of each game beside the program: text tables and project assets.
 # The session mounts it below the user's packs.
 foreach(_game x1 x2 x3)
@@ -68,8 +78,8 @@ foreach(_game x1 x2 x3)
         get_target_property(_zohar_folder zohar BINARY_DIR)
         set(_project_pack "${_zohar_folder}/${_game}.project.zpk")
         add_custom_command(OUTPUT "${_project_pack}"
-            COMMAND zpack "${_project_pack}" "${PROJECT_SOURCE_DIR}/games/${_game}" ${_project_files}
-            DEPENDS zpack ${_project_files}
+            COMMAND "${_zpack}" "${_project_pack}" "${PROJECT_SOURCE_DIR}/games/${_game}" ${_project_files}
+            DEPENDS "${_zpack}" ${_project_files}
             COMMENT "Writing the project data pack ${_game}.project.zpk"
             VERBATIM)
         add_custom_target(zohar_${_game}_project_pack ALL DEPENDS "${_project_pack}")

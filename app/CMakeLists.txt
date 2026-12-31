@@ -54,7 +54,16 @@ endif()
 if(NOT TARGET zohar_x1_main)
     return()
 endif()
-add_executable(zohar
+# On Android the program is a library that SDL's activity loads and whose SDL_main it calls.
+if(ANDROID)
+    add_library(zohar SHARED)
+    target_link_options(zohar PRIVATE
+        "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android.map" -Wl,-Bsymbolic -Wl,-z,max-page-size=16384)
+    set_target_properties(zohar PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/android.map")
+else()
+    add_executable(zohar)
+endif()
+target_sources(zohar PRIVATE
     main.cpp
     session.cpp
     achievements/achievement_account.cpp

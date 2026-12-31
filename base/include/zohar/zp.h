@@ -44,7 +44,8 @@ enum {
     ZP_NATIVE_WIN32 = 1,   /* a = HWND, b = HINSTANCE */
     ZP_NATIVE_X11 = 2,     /* a = Display*, b = Window as integer */
     ZP_NATIVE_WAYLAND = 3, /* a = wl_display*, b = wl_surface* */
-    ZP_NATIVE_METAL = 4    /* a = CAMetalLayer* */
+    ZP_NATIVE_METAL = 4,   /* a = CAMetalLayer* */
+    ZP_NATIVE_ANDROID = 5  /* a = ANativeWindow* */
 };
 
 typedef struct ZpNativeHandle {
@@ -289,6 +290,19 @@ bool zp_open_url(const char *url);
 
 /* Shows a blocking message box, for errors before a window exists. */
 void zp_message_box(const char *title, const char *text, bool is_error);
+
+#ifdef __ANDROID__
+/* Android takes the window's surface away when the program goes to the background and gives another one when
+ * it comes back. The renderer holds this lock while it uses the surface: the system's callback that takes it
+ * away waits for the lock. Returns the ANativeWindow of now, or null while there is none. Every call is
+ * followed by zp_android_surface_unlock, also after null. The same thread may lock it again. */
+void *zp_android_surface_lock(void);
+void zp_android_surface_unlock(void);
+/* Around the program's main function in an activity that another activity started (zp_spawn_self_start): says
+ * that the process runs, and at the end with what status it ended. Nothing in the launcher's own activity. */
+void zp_android_process_begin(void);
+void zp_android_process_end(int status);
+#endif
 
 ZOHAR_EXTERN_C_END
 

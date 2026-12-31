@@ -17,7 +17,7 @@ if(EXISTS "${_ffmpeg_dir}/.complete")
         # puts in bin when the toolchain has a dlltool, else libNAME.dll.a in lib, which the
         # linker takes as well.
         find_library(_ffmpeg_${_lib} NAMES ${_lib} lib${_lib}.dll.a
-            PATHS "${_ffmpeg_dir}/lib" "${_ffmpeg_dir}/bin" NO_DEFAULT_PATH REQUIRED)
+            PATHS "${_ffmpeg_dir}/lib" "${_ffmpeg_dir}/bin" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
         target_link_libraries(zohar_ffmpeg INTERFACE "${_ffmpeg_${_lib}}")
     endforeach()
     set(ZOHAR_FFMPEG_LIBRARY_DIR "${_ffmpeg_dir}/lib")

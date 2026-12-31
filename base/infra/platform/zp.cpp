@@ -30,6 +30,9 @@
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
+#if defined(__ANDROID__)
+#include "zp_android.h"
+#endif
 #if defined(__linux__)
 #include <cstdlib>
 #include <pthread.h>
@@ -58,6 +61,7 @@ struct State {
     ZpWindowHoldFn hold_fn = nullptr;
     void *hold_user = nullptr;
     bool held = false;
+    bool background = false; /* Android: the program is in the background, which holds it */
     /* zp_set_window_redraw_callback */
     ZpWindowRedrawFn redraw_fn = nullptr;
     void *redraw_user = nullptr;
@@ -86,12 +90,30 @@ bool SDLCALL redraw_watch(void *, SDL_Event *e) {
 /* The thread of the window is back in the program's own code: a hold of the system's loop, if
  * one began, is over. */
 void end_window_hold() {
-    if (!g.held)
+    if (!g.held || g.background)
         return;
     g.held = false;
     if (g.hold_fn)
         g.hold_fn(g.hold_user, false);
 }
+
+#if defined(__ANDROID__)
+/* Android stops the program's main thread inside the event pump while another program is in front. The
+ * library tells of it from inside the pump, before it stops: that is a hold like the one of Windows' loop. */
+bool SDLCALL background_watch(void *, SDL_Event *e) {
+    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+        g.background = true;
+        if (!g.held) {
+            g.held = true;
+            if (g.hold_fn)
+                g.hold_fn(g.hold_user, true);
+        }
+    } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND || e->type == SDL_EVENT_TERMINATING) {
+        g.background = false; /* the hold ends when the pump returns */
+    }
+    return true;
+}
+#endif
 
 #ifdef _WIN32
 /* Windows runs a loop of its own inside the platform library's event pump while the user moves or
@@ -288,12 +310,21 @@ int zp_init(const char *app_name) {
 #endif
     SDL_SetAppMetadata(g.app_name.c_str(), nullptr, nullptr);
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+#if defined(__ANDROID__)
+    /* The back button is Escape (zp_poll_event) and does not end the program. */
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) {
         /* Tools and tests run without a display: time and folders still work. */
         zlog_write(log_channel(), ZLOG_WARN, "video start failed (%s), continuing without a display", SDL_GetError());
         if (!SDL_Init(SDL_INIT_EVENTS))
             return Z_ERROR_GENERIC;
     }
+#if defined(__ANDROID__)
+    SDL_AddEventWatch(background_watch, nullptr);
+    zp_android_started();
+#endif
     const char *base = SDL_GetBasePath();
     if (base) {
         std::string marker = std::string(base) + "portable.txt";
@@ -317,6 +348,9 @@ void zp_shutdown(void) {
     if (!SDL_CursorVisible())
         SDL_ShowCursor();
     zp_set_background_execution(false);
+#if defined(__ANDROID__)
+    SDL_RemoveEventWatch(background_watch, nullptr);
+#endif
     SDL_Quit();
     g.started = false;
 }
@@ -365,8 +399,13 @@ ZpWindow *zp_window_create(const ZpWindowDesc *desc) {
         w->windowed_y = desc->y;
         w->windowed_placed = true;
     }
+#if defined(__ANDROID__)
+    zp_window_set_mode(w, desc->mode, desc->display, 0, 0, 0);
+    zp_android_set_window(window);
+#else
     if (desc->mode != ZP_WINDOWED)
         zp_window_set_mode(w, desc->mode, desc->display, 0, 0, 0);
+#endif
     return w;
 }
 
@@ -379,11 +418,22 @@ void zp_window_destroy(ZpWindow *w) {
         w->metal_view = nullptr;
     }
 #endif
+#if defined(__ANDROID__)
+    zp_android_set_window(nullptr);
+#endif
     SDL_DestroyWindow(w->window);
     delete w;
 }
 
 int zp_window_set_mode(ZpWindow *w, int mode, int display, int width, int height, int refresh_millihertz) {
+#if defined(__ANDROID__)
+    /* The window always fills the screen, without the system's bars. The mode asked for is kept as the
+     * current one, so that a caller that compares the two is content. */
+    (void)display, (void)width, (void)height, (void)refresh_millihertz;
+    SDL_SetWindowFullscreen(w->window, true);
+    w->mode = mode;
+    return w->mode;
+#else
     SDL_DisplayID id = display >= 0 ? display_id_at(display) : SDL_GetDisplayForWindow(w->window);
     if (!id)
         id = SDL_GetPrimaryDisplay();
@@ -443,6 +493,7 @@ int zp_window_set_mode(ZpWindow *w, int mode, int display, int width, int height
     SDL_SyncWindow(w->window);
     w->mode = ZP_BORDERLESS;
     return w->mode;
+#endif
 }
 
 void zp_window_move_to_display(ZpWindow *w, int display) {
@@ -520,6 +571,10 @@ int zp_window_native_handle(ZpWindow *w, ZpNativeHandle *out) {
     out->a = w->metal_view ? SDL_Metal_GetLayer(w->metal_view) : nullptr;
     if (out->a)
         out->kind = ZP_NATIVE_METAL;
+#elif defined(__ANDROID__)
+    out->a = SDL_GetPointerProperty(SDL_GetWindowProperties(w->window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+    if (out->a)
+        out->kind = ZP_NATIVE_ANDROID;
 #else
     SDL_PropertiesID props = SDL_GetWindowProperties(w->window);
     const char *driver = SDL_GetCurrentVideoDriver();
@@ -605,7 +660,11 @@ void zp_window_show(ZpWindow *w) {
 }
 
 void zp_window_hide(ZpWindow *w) {
+#if defined(__ANDROID__)
+    (void)w; /* the activity in front covers it */
+#else
     SDL_HideWindow(w->window);
+#endif
 }
 
 void zp_window_raise(ZpWindow *w) {
@@ -764,6 +823,15 @@ bool zp_quit_waiting(void) {
     return SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED);
 }
 
+/* Android's back button (and the back gesture) does what Escape does. */
+static SDL_Scancode key_scancode(SDL_Scancode code) {
+#if defined(__ANDROID__)
+    if (code == SDL_SCANCODE_AC_BACK)
+        return SDL_SCANCODE_ESCAPE;
+#endif
+    return code;
+}
+
 int zp_poll_event(ZpEvent *out) {
     while (SDL_PollEvent(&g.last_event)) {
         end_window_hold();
@@ -786,7 +854,7 @@ int zp_poll_event(ZpEvent *out) {
         case SDL_EVENT_DISPLAY_REMOVED: out->type = ZP_EVENT_DISPLAY_CHANGED; return 1;
         case SDL_EVENT_KEY_DOWN:
             out->type = ZP_EVENT_KEY_DOWN;
-            out->a = static_cast<int>(e.key.scancode);
+            out->a = static_cast<int>(key_scancode(e.key.scancode));
             out->b = e.key.repeat ? 1 : 0;
             out->c = ((e.key.mod & SDL_KMOD_ALT) ? ZP_KEY_MOD_ALT : 0) |
                      ((e.key.mod & SDL_KMOD_CTRL) ? ZP_KEY_MOD_CTRL : 0) |
@@ -795,7 +863,7 @@ int zp_poll_event(ZpEvent *out) {
             return 1;
         case SDL_EVENT_KEY_UP:
             out->type = ZP_EVENT_KEY_UP;
-            out->a = static_cast<int>(e.key.scancode);
+            out->a = static_cast<int>(key_scancode(e.key.scancode));
             return 1;
         case SDL_EVENT_TEXT_INPUT:
             out->type = ZP_EVENT_TEXT;
@@ -1048,8 +1116,13 @@ void zp_wall_clock(ZpDateTime *out) {
 }
 
 int zp_path(int which, char *out, size_t size) {
+#if defined(__ANDROID__)
+    /* The files beside the program travel inside the package, and the activity unpacks them. */
+    const std::string exe_dir = zp_android_program_folder();
+#else
     const char *base = SDL_GetBasePath();
     std::string exe_dir = base ? base : "./";
+#endif
     if (which == ZP_PATH_EXECUTABLE)
         return copy_path(exe_dir, out, size);
 
@@ -1063,11 +1136,15 @@ int zp_path(int which, char *out, size_t size) {
     } else if (g.portable) {
         path = exe_dir + kSub[which];
     } else {
+#if defined(__ANDROID__)
+        path = zp_android_data_folder() + kSub[which];
+#else
         char *pref = SDL_GetPrefPath(nullptr, g.app_name.c_str());
         if (!pref)
             return Z_ERROR_IO;
         path = std::string(pref) + kSub[which];
         SDL_free(pref);
+#endif
     }
     if (!SDL_CreateDirectory(path.c_str()))
         return Z_ERROR_IO;
@@ -1103,6 +1180,11 @@ int zp_system_fallback_font(char *out, size_t size) {
     }
 #else
     static const char *const kPaths[] = {
+#if defined(__ANDROID__)
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/NotoSans-Regular.ttf",
+        "/system/fonts/DroidSans.ttf",
+#endif
         "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -1159,6 +1241,7 @@ void zp_attach_console(void) {
 #endif
 }
 
+#if !defined(__ANDROID__) /* zp_android.cpp: another activity, in a process of its own */
 ZpProcess *zp_spawn_self_start(const char *const *argv) {
     const char *base = SDL_GetBasePath();
     if (!base)
@@ -1251,12 +1334,13 @@ void zp_process_lower(ZpProcess *process) {
 #endif
 }
 
-bool zp_on_battery(void) {
-    return SDL_GetPowerInfo(nullptr, nullptr) == SDL_POWERSTATE_ON_BATTERY;
-}
-
 void zp_process_free(ZpProcess *process) {
     SDL_DestroyProcess(reinterpret_cast<SDL_Process *>(process));
+}
+#endif
+
+bool zp_on_battery(void) {
+    return SDL_GetPowerInfo(nullptr, nullptr) == SDL_POWERSTATE_ON_BATTERY;
 }
 
 #ifdef _WIN32
@@ -1298,6 +1382,7 @@ bool zp_parent_running(void) {
 }
 #endif
 
+#if !defined(__ANDROID__) /* zp_android.cpp */
 int zp_spawn_self(const char *const *argv, int *exit_code) {
     ZpProcess *process = zp_spawn_self_start(argv);
     if (!process)
@@ -1309,7 +1394,9 @@ int zp_spawn_self(const char *const *argv, int *exit_code) {
         *exit_code = code;
     return Z_OK;
 }
+#endif
 
+#if !defined(__ANDROID__)
 namespace {
 struct DialogRequest {
     void (*chosen)(void *, const char *);
@@ -1324,21 +1411,35 @@ void SDLCALL dialog_done(void *userdata, const char *const *files, int) {
     delete request;
 }
 } // namespace
+#endif
 
 void zp_open_file_dialog(ZpWindow *w, const char *title, void (*chosen)(void *user, const char *path), void *user) {
     (void)title;
+#if defined(__ANDROID__)
+    /* The library's own dialogs answer with content addresses, which are no files to open. */
+    (void)w;
+    zp_android_pick(ZP_ANDROID_PICK_FILE, nullptr, chosen, user);
+#else
     SDL_ShowOpenFileDialog(dialog_done, new DialogRequest{chosen, user, {}, {}}, w ? w->window : nullptr, nullptr, 0, nullptr,
                            false);
+#endif
 }
 
 void zp_open_file_dialog_filtered(ZpWindow *w, const char *title, const char *filter_name, const char *extensions,
                                   void (*chosen)(void *user, const char *path), void *user) {
     (void)title;
+#if defined(__ANDROID__)
+    /* The system knows the kinds of file by their media types, which disc images have none of. */
+    (void)w, (void)filter_name, (void)extensions;
+    zp_android_pick(ZP_ANDROID_PICK_FILE, nullptr, chosen, user);
+#else
     DialogRequest *request = new DialogRequest{chosen, user, filter_name, extensions};
     request->filter = {request->filter_name.c_str(), request->filter_pattern.c_str()};
     SDL_ShowOpenFileDialog(dialog_done, request, w ? w->window : nullptr, &request->filter, 1, nullptr, false);
+#endif
 }
 
+#if !defined(__ANDROID__)
 namespace {
 struct SaveDialogRequest {
     void (*chosen)(void *, const char *, int);
@@ -1353,11 +1454,29 @@ void SDLCALL save_dialog_done(void *userdata, const char *const *files, int filt
     delete request;
 }
 } // namespace
+#endif
 
 void zp_save_file_dialog(ZpWindow *w, const char *title, const char *default_name, const char *const *names,
                          const char *const *extensions, int filter_count,
                          void (*chosen)(void *user, const char *path, int filter), void *user) {
     (void)title;
+#if defined(__ANDROID__)
+    /* The chooser of Android has no list of kinds: the first one is taken, and the name's extension is that of
+     * the default name. */
+    (void)w, (void)names, (void)extensions, (void)filter_count;
+    struct AndroidSave {
+        void (*chosen)(void *, const char *, int);
+        void *user;
+    };
+    zp_android_pick(
+        ZP_ANDROID_PICK_SAVE, default_name,
+        [](void *data, const char *path) {
+            AndroidSave *save = static_cast<AndroidSave *>(data);
+            save->chosen(save->user, path, 0);
+            delete save;
+        },
+        new AndroidSave{chosen, user});
+#else
     SaveDialogRequest *request = new SaveDialogRequest{chosen, user, {}, {}, {}, default_name ? default_name : ""};
     for (int i = 0; i < filter_count; i++) {
         request->names.emplace_back(names[i]);
@@ -1367,14 +1486,24 @@ void zp_save_file_dialog(ZpWindow *w, const char *title, const char *default_nam
         request->filters.push_back({request->names[i].c_str(), request->patterns[i].c_str()});
     SDL_ShowSaveFileDialog(save_dialog_done, request, w ? w->window : nullptr, request->filters.data(), filter_count,
                            request->default_name.empty() ? nullptr : request->default_name.c_str());
+#endif
 }
 
 void zp_open_folder_dialog(ZpWindow *w, const char *title, void (*chosen)(void *user, const char *path), void *user) {
     (void)title;
+#if defined(__ANDROID__)
+    (void)w;
+    zp_android_pick(ZP_ANDROID_PICK_FOLDER, nullptr, chosen, user);
+#else
     SDL_ShowOpenFolderDialog(dialog_done, new DialogRequest{chosen, user, {}, {}}, w ? w->window : nullptr, nullptr, false);
+#endif
 }
 
 bool zp_open_folder(const char *path) {
+#if defined(__ANDROID__)
+    (void)path;
+    return false; /* no file manager takes the address of a folder */
+#else
     /* A file: URL, with the characters a URL does not carry as they are written as %XX. */
     if (!path || !path[0])
         return false;
@@ -1411,6 +1540,7 @@ bool zp_open_folder(const char *path) {
         }
     }
     return SDL_OpenURL(url.c_str());
+#endif
 }
 
 bool zp_open_url(const char *url) {
