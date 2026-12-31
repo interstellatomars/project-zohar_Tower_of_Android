@@ -298,6 +298,8 @@ void zp_message_box(const char *title, const char *text, bool is_error);
  * followed by zp_android_surface_unlock, also after null. The same thread may lock it again. */
 void *zp_android_surface_lock(void);
 void zp_android_surface_unlock(void);
+/* Counts a picture that went to the window, for the report on a window that stays black. */
+void zp_android_frame_shown(void);
 /* Around the program's main function in an activity that another activity started (zp_spawn_self_start): says
  * that the process runs, and at the end with what status it ended. Nothing in the launcher's own activity. */
 void zp_android_process_begin(void);

@@ -47,6 +47,11 @@ public class GameActivity extends ZoharActivity implements InputManager.InputDev
         });
     }
 
+    @Override
+    int firstPictureSeconds() {
+        return 30;
+    }
+
     private InputManager inputManager() {
         return (InputManager)getSystemService(Context.INPUT_SERVICE);
     }

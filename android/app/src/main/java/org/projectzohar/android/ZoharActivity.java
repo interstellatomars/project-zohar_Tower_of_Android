@@ -45,10 +45,18 @@ public abstract class ZoharActivity extends SDLActivity {
 
     private long pickToken;
     private int pickKind;
+    private volatile boolean inFront;
     private String pickName;
 
     static native void nativePicked(long token, String path);
     static native void nativeSurfaceGone(boolean gone);
+    /** How many pictures reached the window. */
+    static native int nativeFrames();
+    /** Where the program's main thread is, as a text. */
+    static native String nativeState();
+
+    /** How long the first picture may take before a report is made. */
+    abstract int firstPictureSeconds();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -70,12 +78,41 @@ public abstract class ZoharActivity extends SDLActivity {
         }
         super.onCreate(state);
         useFastestDisplayMode();
+        if (!mBrokenLibraries)
+            watchFirstPicture();
+    }
+
+    /** Makes a report when no picture comes, instead of a black screen that says nothing. */
+    private void watchFirstPicture() {
+        Thread thread = new Thread(() -> {
+            for (int second = 0; second < firstPictureSeconds(); ) {
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (nativeFrames() > 0 || isFinishing() || isDestroyed())
+                    return;
+                if (inFront)
+                    second++;
+            }
+            Report.show(this, "No picture yet", Report.make(this, "no picture after " + firstPictureSeconds() + " s"));
+        }, "zohar-watch");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        inFront = true;
     }
 
     /** After the program's end the process goes at once. onDestroy can come many seconds later, and a session
      *  started until then would get this process, with the memory of the last one, and end with it. */
     @Override
     protected void onPause() {
+        inFront = false;
         super.onPause();
         if (isFinishing() && mSDLThread == null)
             new Handler(Looper.getMainLooper()).postDelayed(

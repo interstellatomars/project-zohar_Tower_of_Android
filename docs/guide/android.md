@@ -43,4 +43,6 @@ The package is then `android/app/build/outputs/apk/release/app-release.apk`. It 
 | The platform layer's side of them | `base/infra/platform/zp_android.cpp` |
 | The surface that comes and goes with the program | `zp_android_surface_lock` and `zr_gpu_present` |
 
+When no picture comes, the program makes a report by itself, and **Report a problem** in the launcher makes one at any time: the tablet, the log and where the program is. It goes to `Download/project-zohar-report.txt`, can be copied or shared, and is not sent anywhere.
+
 To see the program's log, run `adb logcat -s SDL zohar`, or read `data/logs/` in the folder above.

@@ -2245,6 +2245,10 @@ void configure_surface(ZrGpuDevice *d) {
         wgpuDevicePoll(d->device, true, nullptr);
         d->frames_in_flight.clear();
     }
+#ifdef __ANDROID__
+    zlog_write(log_channel(), ZLOG_INFO, "window surface %dx%d, format %d", d->surface_width, d->surface_height,
+               static_cast<int>(format));
+#endif
     wgpuSurfaceConfigure(d->surface, &config);
     d->surface_configured = true;
     d->hdr_active.store(format == WGPUTextureFormat_RGBA16Float, std::memory_order_relaxed);
@@ -8042,6 +8046,12 @@ int zr_gpu_present(ZrGpuDevice *d, ZrGpuTexture *game_target, const ZrGpuPresent
         frame.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
         /* The surface changed under the device. The frame's work already ran, the picture is
          * skipped and the surface is set up again. */
+#ifdef __ANDROID__
+        static int told = 0;
+        if (told++ < 10)
+            zlog_write(log_channel(), ZLOG_WARN, "the window gave no picture to draw into (status %d)",
+                       static_cast<int>(frame.status));
+#endif
         if (frame.texture)
             wgpuTextureRelease(frame.texture);
         timing_frame_end(d, present_encoder);
@@ -8063,6 +8073,9 @@ int zr_gpu_present(ZrGpuDevice *d, ZrGpuTexture *game_target, const ZrGpuPresent
     }
     wgpuTextureRelease(frame.texture);
     end_frame(d);
+#ifdef __ANDROID__
+    zp_android_frame_shown();
+#endif
     return Z_OK;
 }
 

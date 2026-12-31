@@ -11,15 +11,21 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <mutex>
 #include <string>
 #include <sys/file.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <vector>
 
@@ -95,6 +101,45 @@ std::string read_status(int fd) {
     return n > 0 ? std::string(text, static_cast<size_t>(n)) : std::string();
 }
 
+/* ---- Reports ---- */
+
+std::atomic<int> g_frames{0};
+std::atomic<int> g_main_thread{0};
+const int kStackDepth = 48;
+uintptr_t g_stack[kStackDepth];
+int g_stack_count = 0;
+std::atomic<bool> g_stack_done{false};
+
+/* On the thread that is looked at: where it was, and the callers along the chain of frame pointers, which the
+ * compilers of Android keep on ARM. The unwinder does not pass from a signal into the code it interrupted. The
+ * chain is read through the system, which refuses a bad address instead of ending the program. */
+void stack_signal(int, siginfo_t *, void *data) {
+    const int error = errno;
+    const mcontext_t &at = static_cast<ucontext_t *>(data)->uc_mcontext;
+    int count = 0;
+#if defined(__aarch64__)
+    g_stack[count++] = at.pc;
+    g_stack[count++] = at.regs[30];
+    uintptr_t frame = at.regs[29];
+#else
+    g_stack[count++] = static_cast<uintptr_t>(at.gregs[REG_RIP]);
+    uintptr_t frame = static_cast<uintptr_t>(at.gregs[REG_RBP]);
+#endif
+    while (frame && count < kStackDepth) {
+        uintptr_t link[2] = {}; /* the caller's frame, and the address to return to */
+        const iovec to = {link, sizeof(link)}, from = {reinterpret_cast<void *>(frame), sizeof(link)};
+        if (process_vm_readv(getpid(), &to, 1, &from, 1, 0) != static_cast<ssize_t>(sizeof(link)) || !link[1])
+            break;
+        g_stack[count++] = link[1];
+        if (link[0] <= frame)
+            break;
+        frame = link[0];
+    }
+    g_stack_count = count;
+    g_stack_done.store(true, std::memory_order_release);
+    errno = error;
+}
+
 /* ---- Choosers ---- */
 
 struct Pick {
@@ -143,7 +188,56 @@ extern "C" JNIEXPORT void JNICALL Java_org_projectzohar_android_ZoharActivity_na
     g_surface_gone = gone;
 }
 
+void zp_android_frame_shown(void) {
+    g_frames.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_org_projectzohar_android_ZoharActivity_nativeFrames(JNIEnv *, jclass) {
+    return g_frames.load(std::memory_order_relaxed);
+}
+
+/* The addresses are those of the libraries' files, for llvm-symbolizer. */
+extern "C" JNIEXPORT jstring JNICALL Java_org_projectzohar_android_ZoharActivity_nativeState(JNIEnv *env, jclass) {
+    char line[512];
+    std::snprintf(line, sizeof(line), "pictures shown: %d\n", g_frames.load());
+    std::string text = line;
+    const int thread = g_main_thread.load();
+    if (!thread) {
+        text += "the program has not started\n";
+        return env->NewStringUTF(text.c_str());
+    }
+    static std::mutex one;
+    std::lock_guard<std::mutex> lock(one);
+    struct sigaction action = {}, before = {};
+    action.sa_sigaction = stack_signal;
+    action.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    sigaction(SIGUSR2, &action, &before);
+    g_stack_done = false;
+    syscall(SYS_tgkill, getpid(), thread, SIGUSR2);
+    for (int i = 0; i < 100 && !g_stack_done.load(std::memory_order_acquire); i++)
+        usleep(10000);
+    if (!g_stack_done.load(std::memory_order_acquire)) {
+        /* The handler stays: the signal may still come. */
+        text += "the main thread does not answer\n";
+        return env->NewStringUTF(text.c_str());
+    }
+    sigaction(SIGUSR2, &before, nullptr);
+    for (int i = 0; i < g_stack_count; i++) {
+        g_stack[i] &= (uintptr_t{1} << 47) - 1; /* without the signature of a return address */
+        Dl_info info = {};
+        const bool known = dladdr(reinterpret_cast<void *>(g_stack[i]), &info) != 0 && info.dli_fname;
+        const char *slash = known ? std::strrchr(info.dli_fname, '/') : nullptr;
+        std::snprintf(line, sizeof(line), "#%02d %s+0x%zx %s\n", i,
+                      known ? (slash ? slash + 1 : info.dli_fname) : "?",
+                      static_cast<size_t>(g_stack[i] - (known ? reinterpret_cast<uintptr_t>(info.dli_fbase) : 0)),
+                      known && info.dli_sname ? info.dli_sname : "");
+        text += line;
+    }
+    return env->NewStringUTF(text.c_str());
+}
+
 void zp_android_process_begin(void) {
+    g_main_thread = static_cast<int>(syscall(SYS_gettid));
     const char *path = std::getenv("ZOHAR_STATUS_FILE");
     if (!path || !path[0])
         return;
