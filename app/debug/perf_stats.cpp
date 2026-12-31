@@ -54,6 +54,8 @@ struct PerfStats {
     /* A short line in the log every ten seconds without --stats-every: on Android, where the
      * player's report is the only way to see how a device keeps up. */
     bool stats_brief = false;
+    ZrGpuStats hint_timing = {}; /* the device's times when the system last heard of them */
+    int64_t hint_gpu_ns = 0;
     uint64_t stats_phase_start[ZR_GPU_PHASES] = {};
     /* The rows of the Performance panel: the last period's figures, a name and a value each. */
     std::vector<PerfRow> perf_rows;
@@ -328,6 +330,23 @@ void stats_turn(PerfStats *s) {
     ZrGpuStats gpu = {};
     zr_gpu_last_stats(&gpu);
     s->stats_timing_now = gpu;
+#ifdef __ANDROID__
+    {
+        /* The device's time of a picture is known for one in eight: the last one known stands for the others. */
+        const uint64_t frames_timed = gpu.timed_frames - s->hint_timing.timed_frames;
+        if (gpu.timed_frames > s->hint_timing.timed_frames) {
+            uint64_t ns = 0;
+            for (int k = 0; k < ZR_GPU_TIMED_KINDS; k++)
+                ns += gpu.timed_ns[k] - s->hint_timing.timed_ns[k];
+            s->hint_gpu_ns = static_cast<int64_t>(ns / frames_timed);
+            s->hint_timing = gpu;
+        }
+        ZrtClockCounters clock = {};
+        zrt_clock_counters(&clock);
+        zp_android_frame_work(static_cast<int64_t>(clock.last_work_us) * 1000, s->hint_gpu_ns,
+                              static_cast<int64_t>(clock.last_budget_us) * 1000);
+    }
+#endif
     s->stats_upload_bytes += gpu.vertex_bytes + gpu.index_bytes + gpu.uniform_bytes + gpu.texture_write_bytes -
                              gpu.upload_skipped_bytes + gpu.storage_bytes - gpu.storage_skipped_bytes +
                              gpu.buffer_write_bytes;
@@ -565,7 +584,6 @@ void stats_turn(PerfStats *s) {
         }
     }
     if (s->stats_brief && !s->stats_log && !panel) {
-        /* Under 300 characters, which is what a report keeps of a line. */
         uint64_t phase[ZR_GPU_PHASES];
         double ph[ZR_GPU_PHASES];
         zr_gpu_phase_ns(phase);
@@ -576,12 +594,17 @@ void stats_turn(PerfStats *s) {
         const double seconds = static_cast<double>(now - s->stats_start_ns) / 1e9;
         zlog_write(s->log, ZLOG_INFO,
                    "speed: %.1f frames/s, %.1f pictures/s, work %.1f ms (slowest %.0f), models %.1f, cpu %.1f (%.0f%%), "
-                   "gpu %.1f (scene %.1f longest %.1f), encode %.1f acquire %.1f submit %.1f present %.1f wait %.1f, "
+                   "gpu %.1f (depth %.1f flat %.1f views %.1f shadow %.1f present %.1f aa %.1f other %.1f, longest %.1f, %.0f "
+                   "passes), encode %.1f acquire %.1f submit %.1f present %.1f wait %.1f, "
                    "%.0f draws %.0f vertices",
                    logic_frames / seconds, static_cast<double>(pictures) / seconds, work_avg, work_max,
                    static_cast<double>(s->stats_scene_us) / turns / 1000.0,
                    static_cast<double>(cpu - s->stats_cpu_start_ns) / logic_frames / 1e6, cpu_share * 100.0,
-                   timed_all_ms, timed_ms[ZR_GPU_TIMED_DEPTH] + timed_ms[ZR_GPU_TIMED_FLAT], timed_longest_ms,
+                   timed_all_ms, timed_ms[ZR_GPU_TIMED_DEPTH], timed_ms[ZR_GPU_TIMED_FLAT], timed_ms[ZR_GPU_TIMED_VIEWS],
+                   timed_ms[ZR_GPU_TIMED_SHADOW], timed_ms[ZR_GPU_TIMED_PRESENT], timed_ms[ZR_GPU_TIMED_ANTIALIAS],
+                   timed_ms[ZR_GPU_TIMED_OCCLUSION] + timed_ms[ZR_GPU_TIMED_GLOW] + timed_ms[ZR_GPU_TIMED_REFLECT] +
+                       timed_ms[ZR_GPU_TIMED_CONTACT] + timed_ms[ZR_GPU_TIMED_BOUNCE],
+                   timed_longest_ms, timed_passes,
                    ph[ZR_GPU_PHASE_ENCODE], ph[ZR_GPU_PHASE_ACQUIRE], ph[ZR_GPU_PHASE_SUBMIT],
                    ph[ZR_GPU_PHASE_PRESENT], ph[ZR_GPU_PHASE_WAIT], static_cast<double>(s->stats_draws) / turns,
                    static_cast<double>(s->stats_scene_vertices) / turns);

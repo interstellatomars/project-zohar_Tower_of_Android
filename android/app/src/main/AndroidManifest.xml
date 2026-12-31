@@ -26,6 +26,10 @@
         android:hardwareAccelerated="true"
         android:theme="@style/Zohar">
 
+        <!-- The program chooses its own resolution and pace: the system is not to lower them, and its performance
+             mode, where the player turns it on, is for the program as well. -->
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
+
         <activity
             android:name=".LauncherActivity"
             android:exported="true"

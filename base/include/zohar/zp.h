@@ -310,6 +310,10 @@ void zp_android_process_end(int status);
  * the same program on the same system: the caller does without it. _end follows only a _begin that returned true. */
 bool zp_android_driver_begin(const char *name, const char *source);
 void zp_android_driver_end(void);
+/* Tells the system what the latest frame took on the processor and on the graphics chip and what it may take,
+ * once per frame and from one thread. A game that draws thirty pictures a second looks idle to a tablet, which
+ * then lowers its clocks until heavier scenes no longer fit. Nothing where the system has no such interface. */
+void zp_android_frame_work(int64_t cpu_ns, int64_t gpu_ns, int64_t budget_ns);
 #endif
 
 ZOHAR_EXTERN_C_END

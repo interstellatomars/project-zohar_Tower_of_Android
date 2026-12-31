@@ -11,13 +11,17 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <atomic>
+#include <android/performance_hint.h>
 #include <cinttypes>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <jni.h>
@@ -307,6 +311,123 @@ bool zp_android_driver_begin(const char *name, const char *source) {
 
 void zp_android_driver_end(void) {
     g_crash_line[0] = 0;
+}
+
+namespace {
+
+/* The performance hints of the system, looked up by name: they are newer than the oldest system the program runs
+ * on, those that take the time of the graphics chip most of all (Android 15). */
+struct Hints {
+    APerformanceHintManager *(*manager)() = nullptr;
+    APerformanceHintSession *(*create)(APerformanceHintManager *, const int32_t *, size_t, int64_t) = nullptr;
+    int (*target)(APerformanceHintSession *, int64_t) = nullptr;
+    int (*report)(APerformanceHintSession *, int64_t) = nullptr;
+    int (*report_parts)(APerformanceHintSession *, AWorkDuration *) = nullptr;
+    AWorkDuration *(*work_create)() = nullptr;
+    void (*work_start)(AWorkDuration *, int64_t) = nullptr;
+    void (*work_total)(AWorkDuration *, int64_t) = nullptr;
+    void (*work_cpu)(AWorkDuration *, int64_t) = nullptr;
+    void (*work_gpu)(AWorkDuration *, int64_t) = nullptr;
+    APerformanceHintSession *session = nullptr;
+    AWorkDuration *work = nullptr;
+    int64_t target_ns = 0;
+    bool failed = false;
+};
+
+template <typename F> void look_up(void *library, F &function, const char *name) {
+    function = reinterpret_cast<F>(dlsym(library, name));
+}
+
+/* The program's threads that a frame waits for: all but those of Java and the system's libraries. */
+std::vector<int32_t> frame_threads() {
+    std::vector<int32_t> threads;
+    DIR *dir = opendir("/proc/self/task");
+    if (!dir)
+        return threads;
+    while (const dirent *entry = readdir(dir)) {
+        const int tid = std::atoi(entry->d_name);
+        if (tid <= 0)
+            continue;
+        char name[32] = "";
+        const std::string path = "/proc/self/task/" + std::string(entry->d_name) + "/comm";
+        if (FILE *file = std::fopen(path.c_str(), "r")) {
+            if (!std::fgets(name, sizeof(name), file))
+                name[0] = 0;
+            std::fclose(file);
+        }
+        if (std::strncmp(name, "SDLThread", 9) == 0 || std::strcmp(name, "render\n") == 0)
+            threads.push_back(tid);
+    }
+    closedir(dir);
+    return threads;
+}
+
+bool hints_open(Hints &h, int64_t target_ns) {
+    void *library = dlopen("libandroid.so", RTLD_NOW);
+    if (!library)
+        return false;
+    look_up(library, h.manager, "APerformanceHint_getManager");
+    look_up(library, h.create, "APerformanceHint_createSession");
+    look_up(library, h.target, "APerformanceHint_updateTargetWorkDuration");
+    look_up(library, h.report, "APerformanceHint_reportActualWorkDuration");
+    look_up(library, h.report_parts, "APerformanceHint_reportActualWorkDuration2");
+    look_up(library, h.work_create, "AWorkDuration_create");
+    look_up(library, h.work_start, "AWorkDuration_setWorkPeriodStartTimestampNanos");
+    look_up(library, h.work_total, "AWorkDuration_setActualTotalDurationNanos");
+    look_up(library, h.work_cpu, "AWorkDuration_setActualCpuDurationNanos");
+    look_up(library, h.work_gpu, "AWorkDuration_setActualGpuDurationNanos");
+    if (!h.manager || !h.create || !h.target || !h.report)
+        return false;
+    APerformanceHintManager *manager = h.manager();
+    const std::vector<int32_t> threads = frame_threads();
+    if (!manager || threads.empty())
+        return false;
+    h.session = h.create(manager, threads.data(), threads.size(), target_ns);
+    if (!h.session)
+        return false;
+    h.target_ns = target_ns;
+    if (h.report_parts && h.work_create && h.work_start && h.work_total && h.work_cpu && h.work_gpu)
+        h.work = h.work_create();
+    zlog_write(zlog_channel("platform"), ZLOG_INFO, "performance hints: %zu threads, %s", threads.size(),
+               h.work ? "with the graphics chip's time" : "the whole time only");
+    return true;
+}
+
+} // namespace
+
+void zp_android_frame_work(int64_t cpu_ns, int64_t gpu_ns, int64_t budget_ns) {
+    static Hints h;
+    if (h.failed || cpu_ns <= 0 || budget_ns <= 0)
+        return;
+    /* Half of what a frame may take: the clocks then leave room for a scene that is suddenly twice as heavy. */
+    const int64_t target_ns = budget_ns / 2;
+    if (!h.session && !hints_open(h, target_ns)) {
+        h.failed = true;
+        zlog_write(zlog_channel("platform"), ZLOG_INFO, "performance hints: none on this system");
+        return;
+    }
+    if (target_ns != h.target_ns) {
+        h.target(h.session, target_ns);
+        h.target_ns = target_ns;
+    }
+    const int64_t total_ns = std::max(cpu_ns, gpu_ns);
+    int error;
+    if (h.work) {
+        std::timespec now = {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const int64_t now_ns = static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
+        h.work_start(h.work, std::max<int64_t>(now_ns - total_ns, 1));
+        h.work_total(h.work, total_ns);
+        h.work_cpu(h.work, cpu_ns);
+        h.work_gpu(h.work, std::max<int64_t>(gpu_ns, 0));
+        error = h.report_parts(h.session, h.work);
+    } else {
+        error = h.report(h.session, total_ns);
+    }
+    if (error) {
+        h.failed = true;
+        zlog_write(zlog_channel("platform"), ZLOG_WARN, "performance hints: refused with error %d", error);
+    }
 }
 
 void zp_android_process_begin(void) {

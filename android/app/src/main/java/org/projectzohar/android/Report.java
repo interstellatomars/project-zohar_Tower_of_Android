@@ -24,6 +24,8 @@ import android.view.ViewGroup;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.util.ArrayDeque;
@@ -36,7 +38,7 @@ import java.util.concurrent.TimeUnit;
 /** What the program was doing, as a text to send: a tablet without a computer has no other way to its log. */
 final class Report {
     static final String FILE = "project-zohar-report.txt";
-    private static final int LOG_LINES = 150;
+    private static final int LOG_LINES = 60;
 
     private Report() {
     }
@@ -60,6 +62,7 @@ final class Report {
         section(out, "java threads", Report::threads);
         section(out, "picture on the screen", () -> picture(activity));
         section(out, "the program's log", () -> log("-s", ZoharActivity.TAG + ":V"));
+        section(out, "the last game's log", () -> gameLog(activity));
         section(out, "log", () -> log());
         String text = out.toString();
         try {
@@ -154,7 +157,8 @@ final class Report {
         try (BufferedReader in = new BufferedReader(new InputStreamReader(process.getInputStream(), "UTF-8"))) {
             for (String line; (line = in.readLine()) != null; ) {
                 /* One line for each font, and the tablet's own one for each frame. */
-                if (line.contains("Loaded font face") || line.contains("setFrameScheduleFrameStep"))
+                if (line.contains("Loaded font face") || line.contains("setFrameScheduleFrameStep")
+                    || line.contains("/ViewRootImpl") || line.contains(": game: "))
                     continue;
                 line = line.length() > 300 ? line.substring(0, 300) : line;
                 if (first.size() < LOG_LINES) {
@@ -170,6 +174,29 @@ final class Report {
         }
         if (left > 0)
             first.add("... " + left + " lines left out");
+        first.addAll(last);
+        return String.join("\n", first);
+    }
+
+    /** The last session's own log, without what the game itself says: the start has the graphics and the settings,
+     *  the end how the game kept up. Android's log is too short to still hold the start after some minutes. */
+    private static String gameLog(Context context) throws Exception {
+        ArrayList<String> first = new ArrayList<>();
+        ArrayDeque<String> last = new ArrayDeque<>();
+        File file = new File(context.getExternalFilesDir(null), "data/logs/zohar.log");
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(new FileInputStream(file), "UTF-8"))) {
+            for (String line; (line = in.readLine()) != null; ) {
+                if (line.contains("] game: ") || line.contains("Loaded font face"))
+                    continue;
+                if (first.size() < 80) {
+                    first.add(line);
+                    continue;
+                }
+                last.add(line);
+                if (last.size() > 100)
+                    last.remove();
+            }
+        }
         first.addAll(last);
         return String.join("\n", first);
     }
